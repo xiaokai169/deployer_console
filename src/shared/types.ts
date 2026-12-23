@@ -718,6 +718,8 @@ export interface DeployeApi {
   pullEnvironment(projectId: string, environmentId: string, all: boolean): Promise<GitPullResult>
   /** 列出可用分支（本地优先，远程补充） */
   listGitBranches(projectId: string): Promise<GitBranchOption[]>
+  /** 只列出远程跟踪分支（远程构建选择分支，不按同名本地分支去重） */
+  listRemoteBranches(projectId: string): Promise<GitBranchOption[]>
   /** 预览从 source 合并到 target 的提交清单；preferRemote 表示以远程跟踪分支为基准 */
   previewGitMerge(
     projectId: string,

@@ -7,6 +7,7 @@ import {
   cherryPickCommits,
   getEnvironmentGitStatus,
   listGitBranches,
+  listRemoteBranches,
   mergeGitBranch,
   previewGitMerge,
   pullEnvironment
@@ -28,6 +29,9 @@ export function registerGitIpc(): void {
       pullEnvironment(projectId, environmentId, Boolean(all))
   )
   ipcMain.handle('git:branches', (_event, projectId: string) => listGitBranches(projectId))
+  ipcMain.handle('git:remoteBranches', (_event, projectId: string) =>
+    listRemoteBranches(projectId)
+  )
   ipcMain.handle(
     'git:mergePreview',
     (_event, projectId: string, source: string, target: string, preferRemote?: boolean) =>

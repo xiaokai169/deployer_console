@@ -3,7 +3,7 @@ import { createHash } from 'crypto'
 import { promises as fs } from 'fs'
 import { isAbsolute, join, relative, resolve } from 'path'
 import type { GitWatchConfig, LogLevel, WorkspaceStatus } from '@shared/types'
-import { runGit, gitTopLevel, lastLine } from '../utils/git'
+import { runGit, gitTopLevel, lastLine, resolveGitRemote } from '../utils/git'
 import { toError } from '../utils/time'
 import { runCommand } from './build-runner'
 
@@ -427,7 +427,7 @@ export async function resolveRemoteBranchCommit(
   if (!repoRoot) {
     return { ok: false, message: '本地项目目录不是 Git 仓库，无法执行远程构建' }
   }
-  const remoteName = (remote || 'origin').trim() || 'origin'
+  const remoteName = await resolveGitRemote(repoRoot, remote)
   const fetch = await runGit(repoRoot, ['fetch', remoteName, '--prune'], 120000)
   const ref = `refs/remotes/${remoteName}/${name}`
   const resolved = await runGit(repoRoot, ['rev-parse', '--verify', '--quiet', ref], 20000)

@@ -99,6 +99,22 @@ export async function gitTopLevel(path: string): Promise<string | null> {
 }
 
 /**
+ * 解析仓库实际可用的远程名：配置值存在则原样返回；
+ * 配置值与仓库实际 remote 不一致且仓库只有一个 remote 时，回退使用实际的 remote。
+ */
+export async function resolveGitRemote(root: string, configured: string): Promise<string> {
+  const wanted = (configured || 'origin').trim() || 'origin'
+  const result = await runGit(root, ['remote'])
+  if (!result.ok) return wanted
+  const remotes = result.stdout
+    .split(/\r?\n/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+  if (remotes.length === 0 || remotes.includes(wanted)) return wanted
+  return remotes.length === 1 ? remotes[0] : wanted
+}
+
+/**
  * 读取远程跟踪分支 reflog 中最近一次"本机 push"的提交。
  * 只认 `update by push` 记录，fetch / pull 更新不会被当成自己的推送。
  */

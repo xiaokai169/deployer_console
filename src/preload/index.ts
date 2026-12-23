@@ -64,6 +64,7 @@ const api: DeployeApi = {
   pullEnvironment: (projectId, environmentId, all) =>
     ipcRenderer.invoke('git:pull', projectId, environmentId, all),
   listGitBranches: (projectId) => ipcRenderer.invoke('git:branches', projectId),
+  listRemoteBranches: (projectId) => ipcRenderer.invoke('git:remoteBranches', projectId),
   previewGitMerge: (projectId, source, target, preferRemote) =>
     ipcRenderer.invoke('git:mergePreview', projectId, source, target, preferRemote),
   mergeGitBranch: (payload) => ipcRenderer.invoke('git:merge', payload),

@@ -16,7 +16,7 @@ import type {
 } from '@shared/types'
 import { configStore } from './config-store'
 import { deployEngine } from './deploy-engine'
-import { lastLine, probeGitRepo, runGit } from '../utils/git'
+import { lastLine, probeGitRepo, resolveGitRemote, runGit } from '../utils/git'
 
 /** git log 字段分隔符，避免提交信息里出现普通分隔符导致解析错位 */
 const FIELD_SEP = '\x1f'
@@ -435,6 +435,39 @@ export async function listGitBranches(projectId: string): Promise<GitBranchOptio
     if (a.source !== b.source) return a.source === 'local' ? -1 : 1
     return a.name.localeCompare(b.name)
   })
+  return options
+}
+
+/**
+ * 只列出远程跟踪分支（用于远程构建选择分支）。
+ * 与 listGitBranches 不同：不按同名本地分支去重，否则本地分支与远程同名时远程分支会全部消失。
+ */
+export async function listRemoteBranches(projectId: string): Promise<GitBranchOption[]> {
+  const project = configStore.getProjectRaw(projectId)
+  if (!project) return []
+  const context = await repoContext(project)
+  if (!context.ok) return []
+  const { ctx } = context
+  const remote = await resolveGitRemote(ctx.root, ctx.remote)
+
+  const result = await runGit(
+    ctx.root,
+    ['for-each-ref', '--format=%(refname:short)\t%(objectname)', `refs/remotes/${remote}`],
+    GIT_TIMEOUT
+  )
+  if (!result.ok) return []
+  const options: GitBranchOption[] = []
+  for (const line of result.stdout.split(/\r?\n/)) {
+    const [fullName, sha] = line.split('\t')
+    const full = (fullName || '').trim()
+    // refs/remotes/<remote>/HEAD 的 short 名为 <remote>，不包含 /，自然被下面过滤掉
+    if (!full || !sha || full.endsWith('/HEAD')) continue
+    if (!full.startsWith(`${remote}/`)) continue
+    const name = full.slice(remote.length + 1)
+    if (!name) continue
+    options.push({ name, source: 'remote', sha })
+  }
+  options.sort((a, b) => a.name.localeCompare(b.name))
   return options
 }
 

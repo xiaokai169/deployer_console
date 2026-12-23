@@ -86,13 +86,13 @@ async function loadRemoteBranches(): Promise<void> {
   remoteBranches.value = []
   remoteBranch.value = ''
   try {
-    const options = await window.api.listGitBranches(projectId)
-    const remotes = options.filter((branch) => branch.source === 'remote')
+    const remotes = await window.api.listRemoteBranches(projectId)
     remoteBranches.value = remotes
     if (remotes.length === 0) {
-      branchError.value = '未找到远程分支，请确认仓库已配置远程并执行过 git fetch'
+      branchError.value = '未找到远程分支，请先执行一次 git fetch 或点击 Git 面板「刷新远程」'
       return
     }
+    const options = await window.api.listGitBranches(projectId)
     const configured = [
       ...current.environments.map((env) => (env.gitBranch || '').trim()),
       ...parseBranchList(current.gitWatch.branches)
