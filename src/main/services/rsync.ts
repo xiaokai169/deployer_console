@@ -6,7 +6,6 @@ export interface RsyncOptions {
   target: ServerConfig
   localDir: string
   remoteDir: string
-  excludePaths: string[]
   timeoutMs: number
   signal?: AbortSignal
   onProgress: (percent: number) => void
@@ -61,9 +60,6 @@ export async function runRsync(options: RsyncOptions): Promise<void> {
   sshParts.push('-o', `ConnectTimeout=${connectTimeout}`)
 
   const args = ['-az', '--delete', '--info=progress2', '-e', sshParts.join(' ')]
-  for (const exclude of options.excludePaths) {
-    if (exclude) args.push('--exclude', exclude)
-  }
   args.push(
     `${options.localDir.replace(/\\/g, '/')}/`,
     `${target.username}@${target.host}:${options.remoteDir}/`

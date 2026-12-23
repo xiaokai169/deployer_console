@@ -4,16 +4,18 @@
 
 ## 功能
 
-- 多项目配置：基本信息、构建命令、产物校验、发布策略
+- 多项目配置：基本信息、构建方式（源码构建 / 直接发布成品）、产物校验、发布策略
 - 服务器管理：集中维护 SSH 连接（密钥 / 密码），可被多个项目的多个环境复用
-- 项目 → 环境（测试 / 生产）→ 服务器：环境选择服务器，并独立配置根目录、保护路径（跳过 / 软链共享 / 从上一版本复制）、钩子
+- 项目 → 环境（测试 / 生产）→ 服务器：环境选择服务器，并独立配置根目录、发布钩子
+- 根目录按环境独立配置；可开启「使用项目子目录」，把根目录当公共父目录（如 `/www/wwwroot/frontend`），并填写子目录名（如 `ops.arab-bee.com`），实际发布到「父目录/子目录名」
+- 可开启「根目录不存在时自动创建」，发布前自动 `mkdir -p`，要求上级目录可写；与上一条配合可实现新项目零手动建目录
 - 环境级构建：构建命令、产物目录、构建环境变量、自动发布分支，支持测试/生产按分支分别构建部署
 - 一键操作：`预检` / `仅构建` / `选快照发布` / `构建并发布` / `回滚` / `取消`
   - `构建并发布`：先确认目标环境与服务器，再构建 → 生成产物快照 → 按环境发布
   - `选快照发布`：从历史产物快照中选择一份发布，**不再读取本地 dist**，避免把上一次构建（可能属于别的环境）的产物发错
 - 产物快照：每次构建结束后把 dist 固化为只读快照（记录分支 / commit / 构建命令 / 环境变量指纹 / 目标环境），部署只从快照读取；快照与目标环境构建配置不一致时会在确认弹窗与日志中提示
 - 发布确认：发布前展示「环境 / 服务器 / 部署目录 / 产物」对照表，生产环境需二次勾选确认
-- 发布流水线：构建 → 校验 → 文件清单 → 产物快照 → 打包 → 上传 → 远端解压 → 保护路径 → 钩子 → 原子软链切换 → 清理
+- 发布流水线：构建 → 校验 → 文件清单 → 产物快照 → 打包 → 上传 → 远端解压 → 钩子 → 原子软链切换 → 清理
 - SFTP 上传（支持压缩包或逐文件）与 rsync 增量同步
 - 本次变更预览（新增 / 更新 / 删除）、发布历史与按版本回滚
 - 实时日志（级别过滤 / 导出 / 清空）、阶段进度
@@ -26,15 +28,15 @@
 
 ## 技术栈
 
-| 模块 | 方案 |
-| --- | --- |
-| 桌面壳 | Electron + electron-vite |
-| 渲染层 | Vue 3 + Pinia + TypeScript |
-| SSH / SFTP | ssh2 |
-| 打包 | archiver（tar.gz） |
-| 配置存储 | 自研 JSON 存储（userData/deploye.json） |
-| 敏感信息 | Electron safeStorage（OS 级加密） |
-| 应用分发 | electron-builder（NSIS / DMG / AppImage） |
+| 模块       | 方案                                      |
+| ---------- | ----------------------------------------- |
+| 桌面壳     | Electron + electron-vite                  |
+| 渲染层     | Vue 3 + Pinia + TypeScript                |
+| SSH / SFTP | ssh2                                      |
+| 打包       | archiver（tar.gz）                        |
+| 配置存储   | 自研 JSON 存储（userData/deploye.json）   |
+| 敏感信息   | Electron safeStorage（OS 级加密）         |
+| 应用分发   | electron-builder（NSIS / DMG / AppImage） |
 
 ## 开发与构建
 
@@ -44,7 +46,8 @@ npm run dev          # 开发模式
 npm run typecheck    # 类型检查
 npm run build        # 类型检查 + 构建
 npm run dist:win     # 构建 Windows 安装包（输出 dist/）
-npm run release:win  # 构建并上传到 GitHub Releases（需要 GH_TOKEN）
+
+  # 构建并上传到 GitHub Releases（需要 GH_TOKEN）
 ```
 
 ## 版本更新（自动更新）
@@ -59,11 +62,15 @@ npm run release:win  # 构建并上传到 GitHub Releases（需要 GH_TOKEN）
 
 ```bash
 # 1. 递增版本号（直接改 package.json 的 version，git 仓库中也可用 npm version patch）
-# 2. 设置 Token 后构建并发布
-#    Git Bash（已登录 gh CLI 时可直接复用）：
-GH_TOKEN=$(gh auth token) npm run release:win
-#    PowerShell：
-$env:GH_TOKEN=(gh auth token); npm run release:win
+# 2. 构建并发布（脚本自动复用 gh CLI 的登录态，无需手动设置 token）
+npm run release:win
+
+# 未登录 gh CLI 时，可显式指定 token：
+GH_TOKEN=ghp_xxx npm run release:win                 # Git Bash
+$env:GH_TOKEN="ghp_xxx"; npm run release:win         # PowerShell
+
+# 只想打包、不发版：
+npm run dist:win
 ```
 
 `release:win` 会把安装包、`latest.yml`、`.exe.blockmap` 上传到对应版本的 GitHub Release。**三者必须在一起**，客户端依赖 `latest.yml` 判断版本并校验安装包。
@@ -80,7 +87,7 @@ $env:GH_TOKEN=(gh auth token); npm run release:win
 测试或便携运行时可指定独立配置目录，避免污染正式配置：
 
 ```bash
-DEPLOYE_USER_DATA=F:/deploye/.test-userdata npx electron .
+DEPLOYE_USER_DATA=E:/work/tool/deploye/.test-userdata npx electron .
 ```
 
 ## 目录结构
@@ -96,7 +103,7 @@ src/
 │  │  ├─ build-runner.ts    # 本地构建命令执行
 │  │  ├─ artifact.ts        # 产物遍历、校验、文件清单
 │  │  ├─ artifact-store.ts  # 产物快照存储与过期清理
-│  │  ├─ packager.ts        # tar.gz 打包（支持排除保护路径）
+│  │  ├─ packager.ts        # tar.gz 打包
 │  │  ├─ ssh-client.ts      # SSH 连接、exec、SFTP 上传
 │  │  ├─ rsync.ts           # 本机 rsync 同步
 │  │  ├─ remote-deployer.ts # 远端解压、软链、钩子、清理、回滚
@@ -134,10 +141,6 @@ src/
 - `uploads` 仅作为解压暂存：tar.gz 解压成功后立即删除；解压失败时保留，便于排查
 
 - 切换使用 `ln -sfn`，Linux 上为原子操作；`current` 若已是真实目录会切换失败，需先手工处理
-- 保护路径规则：
-  - `跳过`：在打包 / rsync 时排除，版本目录中不出现
-  - `软链共享`：将 `<根目录>/<路径>` 软链到 `<版本目录>/<路径>`，所有版本共用同一份
-  - `从上一版本复制`：在切换 `current` 之前，把上一个生效版本中的同名文件 / 目录用 `cp -a` 复制到新版本目录（先删除新版本中的同名内容）；首个版本无上一版本时自动跳过。放在切换前完成，避免线上短暂缺文件
 - 部署互斥锁：
   - 发布 / 回滚前在 `<根目录>/.deploye.lock` 原子创建锁（`mkdir`），同一目录同一时刻只允许一个发布流程
   - 已被占用时直接停止，提示占用人、主机、项目、版本、开始时间
@@ -151,10 +154,19 @@ src/
 - **服务器**（右上角「服务器管理」）：只保存 SSH 连接信息（名称、主机、端口、账号、密钥/密码），可被多个环境复用；连接测试、修改、删除都在这里
 - **环境**（项目下，默认「测试环境」「生产环境」）：选择一台服务器，并配置：
   - 根目录与目录结构（uploads / releases / current / 保留版本数）
-  - 保护路径、发布钩子
+  - 发布钩子
   - 环境级构建：构建命令、产物目录、构建环境变量（每行 `KEY=VALUE`）
   - 自动发布分支（如 `develop` / `main`）与「参与 Git 自动发布」开关
 - **发布选择**：右侧环境卡片勾选哪些环境就操作哪些
+
+### 构建方式
+
+项目设置「构建与打包 → 构建方式」提供两种明确模式：
+
+- **从源码构建**：执行构建命令后再发布产物目录，适合常规前端工程
+- **直接发布成品**：不执行任何构建命令，也不读取构建环境变量，直接把「成品目录」当作发布内容，适合 Unity / 导出的 WebGL、第三方交付包等已有成品；该模式下环境级构建命令会被忽略
+
+两种模式都走完整流水线（校验 → 文件清单 → 产物快照 → 传输/打包 → 远端切换），只是是否执行构建命令不同。
 
 行为：
 
@@ -189,11 +201,12 @@ src/
 
 ## Git 自动发布
 
-在项目配置的「Git 自动发布」Tab 中开启后，应用会周期性监听本地仓库的远程跟踪分支：
+在项目配置的「Git 自动发布」Tab 中开启后，应用会监听本地仓库的远程跟踪分支：
 
 - 触发来源二选一：
-  - **仅本机推送（默认）**：只响应你在本仓库执行的 `git push`（依据 reflog 中 `update by push` 记录），同事推送、`fetch`、`pull` 都不会触发，也不会执行定时 fetch
-  - **任意人推送**：定时 fetch 主分支，任何人推送都会触发。多台机器/多个人同时开启会重复构建发布，建议只保留一台
+  - **仅本机推送（默认）**：通过文件系统监听 `.git/logs/refs/remotes/<remote>` 下的 reflog 变化，只响应你在本仓库执行的 `git push`（依据 `update by push` 记录）。该模式**不做定时轮询、不执行 `git fetch`**，push 后立即触发一次检查；同事推送、`fetch`、`pull` 都不会触发
+  - **任意人推送**：按配置间隔定时检查，并定期 `git fetch` 主分支，任何人推送都会触发。多台机器同时开启也不会重复发布：构建前会比对目标服务器 current 版本记录的提交，已在同一提交上的环境自动跳过
+- 跨机器去重：每次发布会把提交信息写入远端版本目录的 `.deploy.json`；自动发布构建前读取目标服务器 current 版本的该文件，若目标已在该提交上则跳过，不做构建与上传。只比对自动发布，手动发布始终执行；回滚后 current 指向旧版本，会按旧提交重新判定
 - 分支来源：环境配置了「自动发布分支」时按分支独立监听（如 `develop` → 测试、`main` → 生产）；都未配置时使用项目全局分支（远程名、间隔可配置）
 - 检测到**新的已推送提交**后，只发布该分支关联的环境，并按各环境的有效构建配置分组构建（构建 → 校验 → 打包 → 上传 → 切换）
 - 环境关闭「参与 Git 自动发布」后不会参与自动发布，只能手动发布

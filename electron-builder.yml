@@ -15,6 +15,8 @@ publish:
   # 必须是正式 Release 才能被 electron-updater 识别（draft / prerelease 不生效）
   releaseType: release
 win:
+  # 1536x1536 的 PNG 源图，electron-builder 会自动生成多尺寸 ico
+  icon: resources/icon.png
   target:
     - target: nsis
       arch: [x64]
@@ -24,8 +26,10 @@ nsis:
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: always
 mac:
+  icon: resources/icon.png
   target: [dmg]
   category: public.app-category.developer-tools
 linux:
+  icon: resources/icon.png
   target: [AppImage]
   category: Development

@@ -12,6 +12,9 @@ import type {
 import { createDefaultEnvironment, createDefaultProject } from '@shared/defaults'
 
 export type SettingsTab = 'basic' | 'build' | 'strategy' | 'autodeploy' | 'servers'
+export type SaveStatus = 'idle' | 'saving' | 'saved' | 'error'
+/** 构建方式：本地构建使用当前工作区；远程构建从远程分支提交在独立工作区构建 */
+export type PublishBuildMode = 'local' | 'remote'
 
 interface ServerStatus {
   ok: boolean
@@ -27,6 +30,8 @@ interface ServerDialogState {
 export const useProjectStore = defineStore('projects', {
   state: () => ({
     projects: [] as Project[],
+    /** 全局服务器库：所有项目/环境共用 */
+    servers: [] as ServerConfig[],
     currentId: null as string | null,
     activeEnvironmentId: null as string | null,
     selectedEnvironmentIds: [] as string[],
@@ -45,10 +50,20 @@ export const useProjectStore = defineStore('projects', {
     environmentSettingsOpen: false,
     environmentSettingsId: null as string | null,
     snapshotDialogOpen: false,
-    publishDialog: { open: false, kind: 'deploy' as JobKind },
+    rollbackDialogOpen: false,
+    publishDialog: {
+      open: false,
+      kind: 'deploy' as JobKind,
+      buildMode: 'local' as PublishBuildMode
+    },
     operator: '',
     loaded: false,
-    saving: false
+    saving: false,
+    /** 保存期间又有变更时置位，本轮结束后自动补存，避免变更被丢弃 */
+    savePending: false,
+    saveStatus: 'idle' as SaveStatus,
+    saveError: '',
+    lastSavedAt: 0
   }),
   getters: {
     current(state): Project | null {
@@ -69,6 +84,7 @@ export const useProjectStore = defineStore('projects', {
   },
   actions: {
     async load() {
+      this.servers = await window.api.listServers()
       this.projects = await window.api.listProjects()
       this.loaded = true
       if (this.projects.length > 0) {
@@ -104,24 +120,32 @@ export const useProjectStore = defineStore('projects', {
     },
     async save() {
       const project = this.current
-      if (!project || this.saving) return
+      if (!project) return
+      // 正在保存时不再直接丢弃本次变更，而是等本轮结束后补存
+      if (this.saving) {
+        this.savePending = true
+        return
+      }
       this.saving = true
+      this.saveStatus = 'saving'
       try {
         // 去掉 Vue 响应式代理后再走 IPC，否则结构化克隆会失败
         const plain = JSON.parse(JSON.stringify(project)) as Project
-        const saved = await window.api.saveProject(plain)
-        for (const server of project.targets) {
-          const match = saved.targets.find((s) => s.id === server.id)
-          if (match) {
-            server.hasPassword = match.hasPassword
-            server.hasPassphrase = match.hasPassphrase
-          }
-        }
+        await window.api.saveProject(plain)
         void this.loadOperator()
+        this.saveStatus = 'saved'
+        this.saveError = ''
+        this.lastSavedAt = Date.now()
       } catch (err) {
+        this.saveStatus = 'error'
+        this.saveError = (err as Error)?.message || String(err)
         console.error('[project] 保存失败', err)
       } finally {
         this.saving = false
+        if (this.savePending) {
+          this.savePending = false
+          void this.save()
+        }
       }
     },
     async addProject() {
@@ -172,11 +196,19 @@ export const useProjectStore = defineStore('projects', {
     closeSnapshotDialog() {
       this.snapshotDialogOpen = false
     },
-    openPublishDialog(kind: JobKind) {
-      this.publishDialog = { open: true, kind }
+    openRollbackDialog() {
+      if (!this.activeEnvironmentId) return
+      this.rollbackDialogOpen = true
+      void this.loadReleases()
+    },
+    closeRollbackDialog() {
+      this.rollbackDialogOpen = false
+    },
+    openPublishDialog(kind: JobKind, buildMode: PublishBuildMode = 'local') {
+      this.publishDialog = { open: true, kind, buildMode }
     },
     closePublishDialog() {
-      this.publishDialog = { open: false, kind: 'deploy' }
+      this.publishDialog = { open: false, kind: 'deploy', buildMode: 'local' }
     },
     async loadSnapshots() {
       if (!this.currentId) {
@@ -226,38 +258,28 @@ export const useProjectStore = defineStore('projects', {
     closeServerDialog() {
       this.serverDialog = { open: false, mode: 'add', serverId: '' }
     },
-    async addServerFrom(server: ServerConfig) {
-      const project = this.current
-      if (!project) return
-      project.targets.push(server)
-      const environment = this.activeEnvironment
-      if (environment && !environment.serverId) environment.serverId = server.id
-      await this.save()
+    async saveServer(input: ServerConfig): Promise<ServerConfig> {
+      const saved = await window.api.saveServer(input)
+      const index = this.servers.findIndex((server) => server.id === saved.id)
+      if (index >= 0) this.servers[index] = saved
+      else this.servers.push(saved)
+      return saved
     },
-    async updateServerConnection(serverId: string, patch: Partial<ServerConfig>) {
-      const project = this.current
-      if (!project) return
-      const server = project.targets.find((s) => s.id === serverId)
-      if (!server) return
-      Object.assign(server, patch)
-      await this.save()
-    },
-    async removeServer(serverId: string) {
-      const project = this.current
-      if (!project) return
-      project.targets = project.targets.filter((s) => s.id !== serverId)
-      for (const environment of project.environments) {
-        if (environment.serverId === serverId) environment.serverId = ''
+    /** 删除全局服务器：主进程会清理所有项目环境的引用，这里同步内存副本 */
+    async deleteServer(serverId: string): Promise<void> {
+      await window.api.deleteServer(serverId)
+      this.servers = this.servers.filter((server) => server.id !== serverId)
+      for (const project of this.projects) {
+        for (const environment of project.environments) {
+          if (environment.serverId === serverId) environment.serverId = ''
+        }
       }
       const status = { ...this.serverStatus }
       delete status[serverId]
       this.serverStatus = status
-      await this.save()
     },
     async testServer(serverId: string): Promise<TargetTestResult> {
-      const project = this.current
-      if (!project) return { ok: false, message: '项目不存在' }
-      const result = await window.api.testServer(project.id, serverId)
+      const result = await window.api.testServer(serverId)
       this.serverStatus[serverId] = { ok: result.ok, message: result.message }
       return result
     },
@@ -266,7 +288,7 @@ export const useProjectStore = defineStore('projects', {
       const project = this.current
       if (!project) return
       const environment = createDefaultEnvironment(`环境 ${project.environments.length + 1}`, {
-        serverId: project.targets[0]?.id ?? ''
+        serverId: this.servers[0]?.id ?? ''
       })
       project.environments.push(environment)
       this.activeEnvironmentId = environment.id

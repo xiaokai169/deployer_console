@@ -9,6 +9,16 @@ export interface RunCommandOptions {
   env?: NodeJS.ProcessEnv
 }
 
+/**
+ * 部署流水线必须在无人值守下运行：CI 与包管理器的交互式确认（如 pnpm 询问是否清空
+ * node_modules）在非 TTY 子进程里会一直等待输入，直接卡死任务。
+ */
+const NON_INTERACTIVE_ENV: Record<string, string> = {
+  CI: 'true',
+  npm_config_confirm_modules_purge: 'false',
+  npm_config_update_notifier: 'false'
+}
+
 function killTree(child: ChildProcess): void {
   if (!child.pid) return
   if (process.platform === 'win32') {
@@ -38,7 +48,9 @@ export function runCommand(options: RunCommandOptions): Promise<number> {
         cwd: options.cwd,
         shell: true,
         windowsHide: true,
-        env: { ...process.env, ...options.env },
+        // 关闭 stdin：任何未预期的交互式提示会立即读到 EOF 失败，而不是挂起到超时
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, ...NON_INTERACTIVE_ENV, ...options.env },
         detached: process.platform !== 'win32'
       })
     } catch (err) {
@@ -74,7 +86,7 @@ export function runCommand(options: RunCommandOptions): Promise<number> {
     if (options.timeoutMs && options.timeoutMs > 0) {
       timer = setTimeout(() => {
         killTree(child)
-        finish(() => reject(new Error(`构建超时（${Math.round((options.timeoutMs ?? 0) / 1000)}s）`)))
+        finish(() => reject(new Error(`命令执行超时（${Math.round((options.timeoutMs ?? 0) / 1000)}s）`)))
       }, options.timeoutMs)
     }
 

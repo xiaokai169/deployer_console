@@ -41,6 +41,21 @@ export async function runWithConcurrency<T, R>(
   return results.filter((r): r is WorkerResult<T, R> => Boolean(r))
 }
 
-export function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+/** 可取消的延时：abort 时立即 reject，避免重试等待期间取消还要等满整个间隔 */
+export function delay(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('已取消'))
+      return
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(new Error('已取消'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }

@@ -35,9 +35,11 @@ const api: DeployeApi = {
   getOperator: (projectId) => ipcRenderer.invoke('project:operator', projectId),
   pickDirectory: () => ipcRenderer.invoke('dialog:pickDirectory'),
   pickKeyFile: () => ipcRenderer.invoke('dialog:pickKeyFile'),
-  testServer: (projectId, serverId) => ipcRenderer.invoke('server:test', projectId, serverId),
-  testServerDraft: (projectId, server) =>
-    ipcRenderer.invoke('server:testDraft', projectId, server),
+  listServers: () => ipcRenderer.invoke('server:list'),
+  saveServer: (server) => ipcRenderer.invoke('server:save', server),
+  deleteServer: (id) => ipcRenderer.invoke('server:delete', id),
+  testServer: (serverId) => ipcRenderer.invoke('server:test', serverId),
+  testServerDraft: (server) => ipcRenderer.invoke('server:testDraft', server),
   listEnvironmentReleases: (projectId, environmentId) =>
     ipcRenderer.invoke('environment:releases', projectId, environmentId),
   listSnapshots: (projectId) => ipcRenderer.invoke('snapshot:list', projectId),
@@ -45,6 +47,9 @@ const api: DeployeApi = {
     ipcRenderer.invoke('snapshot:delete', projectId, snapshotId),
   listFlows: (projectId) => ipcRenderer.invoke('flow:list', projectId),
   clearFlows: (projectId) => ipcRenderer.invoke('flow:clear', projectId),
+  getNotifyConfig: () => ipcRenderer.invoke('notify:get'),
+  saveNotifyConfig: (config) => ipcRenderer.invoke('notify:save', config),
+  testNotify: (config) => ipcRenderer.invoke('notify:test', config),
   getUpdateState: () => ipcRenderer.invoke('update:state'),
   checkForUpdates: () => ipcRenderer.invoke('update:check'),
   installUpdate: () => ipcRenderer.invoke('update:install'),
@@ -53,6 +58,17 @@ const api: DeployeApi = {
   checkGitNow: (projectId) => ipcRenderer.invoke('git:check', projectId),
   getWorkspaceStatus: (projectId) => ipcRenderer.invoke('git:workspace', projectId),
   cleanWorkspace: (projectId) => ipcRenderer.invoke('git:cleanWorkspace', projectId),
+  checkGitRepo: (projectId) => ipcRenderer.invoke('git:probe', projectId),
+  getEnvironmentGitStatus: (projectId, environmentId, limit) =>
+    ipcRenderer.invoke('git:envStatus', projectId, environmentId, limit),
+  pullEnvironment: (projectId, environmentId, all) =>
+    ipcRenderer.invoke('git:pull', projectId, environmentId, all),
+  listGitBranches: (projectId) => ipcRenderer.invoke('git:branches', projectId),
+  previewGitMerge: (projectId, source, target, preferRemote) =>
+    ipcRenderer.invoke('git:mergePreview', projectId, source, target, preferRemote),
+  mergeGitBranch: (payload) => ipcRenderer.invoke('git:merge', payload),
+  cherryPickCommits: (projectId, environmentId, shas) =>
+    ipcRenderer.invoke('git:cherryPick', projectId, environmentId, shas),
   getTeamRepo: () => ipcRenderer.invoke('teamRepo:get'),
   saveTeamRepo: (config) => ipcRenderer.invoke('teamRepo:save', config),
   testTeamRepo: () => ipcRenderer.invoke('teamRepo:test'),
@@ -61,12 +77,18 @@ const api: DeployeApi = {
     ipcRenderer.invoke('teamRepo:publish', projectId, password),
   fetchTeamProject: (fileName, password) =>
     ipcRenderer.invoke('teamRepo:fetch', fileName, password),
+  publishTeamProjects: (projectIds, password) =>
+    ipcRenderer.invoke('teamRepo:publishBatch', projectIds, password),
+  fetchTeamProjects: (fileNames, password) =>
+    ipcRenderer.invoke('teamRepo:fetchBatch', fileNames, password),
   startJob: (payload) => ipcRenderer.invoke('job:start', payload),
-  cancelJob: () => ipcRenderer.invoke('job:cancel'),
-  getJobState: () => ipcRenderer.invoke('job:state'),
+  cancelJob: (projectId) => ipcRenderer.invoke('job:cancel', projectId),
+  getJobState: (projectId) => ipcRenderer.invoke('job:state', projectId),
+  getRunningProjects: () => ipcRenderer.invoke('job:runningProjects'),
   exportLogs: (content) => ipcRenderer.invoke('logs:export', content),
   onLog: (cb) => subscribe('job:log', cb),
   onProgress: (cb) => subscribe('job:progress', cb),
+  onTargetProgress: (cb) => subscribe('job:target-progress', cb),
   onStage: (cb) => subscribe('job:stage', cb),
   onState: (cb) => subscribe('job:state', cb),
   onDiff: (cb) => subscribe('job:diff', cb),

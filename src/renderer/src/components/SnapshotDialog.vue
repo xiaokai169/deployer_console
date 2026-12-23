@@ -52,7 +52,7 @@ async function remove(snapshot: ArtifactSnapshot): Promise<void> {
 </script>
 
 <template>
-  <div class="overlay" @click.self="store.closeSnapshotDialog()">
+  <div class="overlay">
     <div class="modal" style="width: 720px">
       <div class="modal-head">
         选择产物快照
@@ -65,7 +65,7 @@ async function remove(snapshot: ArtifactSnapshot): Promise<void> {
 
         <div v-if="store.snapshotLoading" class="empty">正在读取快照...</div>
         <div v-else-if="store.snapshots.length === 0" class="empty">
-          暂无可用快照<br /><b>执行一次「仅构建」或「构建并发布」后生成</b>
+          暂无可用快照<br /><b>执行一次「仅构建」或「本地 / 远程构建并发布」后生成</b>
         </div>
 
         <div
@@ -89,7 +89,7 @@ async function remove(snapshot: ArtifactSnapshot): Promise<void> {
             <span v-else class="snap-badge ok">配置匹配</span>
           </div>
           <div class="snap-line snap-sub">
-            <span class="mono">{{ snapshot.buildCommand || '（跳过构建）' }}</span>
+            <span class="mono">{{ snapshot.buildCommand || '（不执行构建）' }}</span>
             <span>·</span>
             <span class="mono">{{ snapshot.distDir }}</span>
             <span v-if="snapshot.commit">· {{ snapshot.commit.slice(0, 8) }}</span>

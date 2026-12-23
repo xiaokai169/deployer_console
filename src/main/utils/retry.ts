@@ -16,7 +16,7 @@ export async function withRetry<T>(
       lastError = err instanceof Error ? err : new Error(String(err))
       if (attempt < total) {
         onRetry?.(lastError, attempt)
-        await delay(1000 * attempt)
+        await delay(1000 * attempt, signal)
       }
     }
   }

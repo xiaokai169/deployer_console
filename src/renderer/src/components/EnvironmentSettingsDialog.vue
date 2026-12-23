@@ -36,11 +36,7 @@ async function removeEnvironment(): Promise<void> {
 </script>
 
 <template>
-  <div
-    v-if="store.environmentSettingsOpen"
-    class="overlay"
-    @click.self="store.closeEnvironmentSettings()"
-  >
+  <div v-if="store.environmentSettingsOpen" class="overlay">
     <div class="modal settings-modal" style="width: 800px">
       <div class="modal-head">
         环境设置{{ environment ? ` · ${environment.name}` : '' }}

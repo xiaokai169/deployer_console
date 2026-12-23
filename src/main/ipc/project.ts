@@ -17,6 +17,7 @@ import type {
 } from '@shared/types'
 import { normalizeProject, nowIso } from '@shared/defaults'
 import { configStore } from '../services/config-store'
+import { deployEngine } from '../services/deploy-engine'
 import { removeProjectArtifacts } from '../services/artifact-store'
 import { resolveOperator } from '../services/operator'
 import {
@@ -45,6 +46,8 @@ export function registerProjectIpc(): void {
   ipcMain.handle('project:list', () => configStore.listProjects())
   ipcMain.handle('project:save', async (_event, project: Project) => configStore.saveProject(project))
   ipcMain.handle('project:delete', async (_event, id: string) => {
+    // 先终止该项目的任务并清掉状态，再删除数据，避免运行中的任务继续写回配置
+    deployEngine.forget(id)
     await configStore.deleteProject(id)
     await removeProjectArtifacts(id)
   })
@@ -65,18 +68,27 @@ export function registerProjectIpc(): void {
         return { saved: false, message: '加密口令至少 6 位' }
       }
 
+      // 项目只保存环境对服务器的引用，导出时把实际用到的服务器连接一并带上
+      const servers = configStore.getServersForProject(project)
       const payload: ProjectExportFile = {
         format: 'deploye-project',
-        version: 1,
+        version: 2,
         exportedAt: nowIso(),
-        project: normalizeProject(project)
+        project: normalizeProject(project),
+        servers: servers.map((server) => ({
+          ...server,
+          password: undefined,
+          passphrase: undefined,
+          hasPassword: undefined,
+          hasPassphrase: undefined
+        }))
       }
 
       if (includeSecrets) {
         const secrets: ImportedSecretMap = {}
-        for (const target of project.targets) {
-          const secret = configStore.getSecret(target.id)
-          if (secret.password || secret.passphrase) secrets[target.id] = secret
+        for (const server of servers) {
+          const secret = configStore.getSecret(server.id)
+          if (secret.password || secret.passphrase) secrets[server.id] = secret
         }
         if (Object.keys(secrets).length > 0) {
           payload.secrets = encryptJson(secrets, options.passphrase as string)
@@ -160,8 +172,9 @@ export function registerProjectIpc(): void {
         }
       }
 
-      const project = buildImportedProject(payload.project, secrets)
-      const warnings = await collectImportWarnings(project)
+      const { project, servers } = buildImportedProject(payload.project, secrets, payload.servers)
+      const warnings = await collectImportWarnings(project, servers)
+      await configStore.addServers(servers)
       const saved = await configStore.saveProject(project)
       pendingImport = null
       return { ok: true, project: saved, warnings }

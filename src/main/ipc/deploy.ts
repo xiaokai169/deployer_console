@@ -1,25 +1,17 @@
 import { ipcMain } from 'electron'
-import type { JobStartPayload, ServerConfig } from '@shared/types'
+import type { JobStartPayload } from '@shared/types'
 import { deployEngine } from '../services/deploy-engine'
 import { deleteSnapshot, listSnapshots } from '../services/artifact-store'
 import { configStore } from '../services/config-store'
-import {
-  listEnvironmentReleases,
-  testServerConnection,
-  testServerDraft
-} from '../services/inspect'
+import { listEnvironmentReleases } from '../services/inspect'
 
 export function registerDeployIpc(): void {
   ipcMain.handle('job:start', (event, payload: JobStartPayload) => deployEngine.start(payload, event.sender))
-  ipcMain.handle('job:cancel', () => deployEngine.cancel())
-  ipcMain.handle('job:state', () => deployEngine.getState())
+  // 取消 / 查询按项目隔离：一个项目的任务不会影响另一个项目
+  ipcMain.handle('job:cancel', (_event, projectId?: string) => deployEngine.cancel(projectId))
+  ipcMain.handle('job:state', (_event, projectId?: string) => deployEngine.getState(projectId))
+  ipcMain.handle('job:runningProjects', () => deployEngine.getRunningProjectIds())
 
-  ipcMain.handle('server:test', (_event, projectId: string, serverId: string) =>
-    testServerConnection(projectId, serverId)
-  )
-  ipcMain.handle('server:testDraft', (_event, projectId: string, server: ServerConfig) =>
-    testServerDraft(projectId, server)
-  )
   ipcMain.handle('environment:releases', (_event, projectId: string, environmentId: string) =>
     listEnvironmentReleases(projectId, environmentId)
   )

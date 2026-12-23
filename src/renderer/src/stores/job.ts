@@ -2,12 +2,17 @@ import { defineStore } from 'pinia'
 import type {
   DiffPayload,
   DiffResult,
+  JobDonePayload,
   JobKind,
+  JobSource,
   JobState,
   LogEntry,
   LogLevel,
   ProgressPayload,
-  StartJobResult
+  StartJobResult,
+  StagePayload,
+  TargetProgress,
+  TargetProgressPayload
 } from '@shared/types'
 import { useProjectStore } from './project'
 
@@ -17,6 +22,18 @@ let bound = false
 let subscriptions: number[] = []
 let localLogSeq = 0
 
+const MAX_LOGS = 3000
+const IDLE_STATE: JobState = { kind: null, status: 'idle', stage: '', percent: 0, text: '空闲' }
+
+interface LastStartArgs {
+  kind: JobKind
+  environmentIds: string[]
+  releaseName?: string
+  snapshotId?: string
+  /** 远程构建的来源（本地构建为 undefined） */
+  source?: JobSource
+}
+
 function localTime(): string {
   const now = new Date()
   return [now.getHours(), now.getMinutes(), now.getSeconds()]
@@ -24,34 +41,75 @@ function localTime(): string {
     .join(':')
 }
 
+function idleFor(projectId: string): JobState {
+  return { ...IDLE_STATE, projectId }
+}
+
+/**
+ * 任务状态按项目分组保存：
+ * 主进程允许不同项目并行执行任务，界面只展示当前项目的状态与日志，
+ * 切换项目时看到的始终是该项目自己的任务，互不串台。
+ */
 export const useJobStore = defineStore('job', {
   state: () => ({
-    state: { kind: null, status: 'idle', stage: '', percent: 0, text: '空闲' } as JobState,
-    logs: [] as LogEntry[],
-    diffByTarget: {} as Record<string, DiffResult>,
-    lastDiff: null as DiffResult | null,
+    statesByProject: {} as Record<string, JobState>,
+    /** 每目标（环境 ID）独立进度，按项目隔离 */
+    targetProgressByProject: {} as Record<string, Record<string, TargetProgress>>,
+    logsByProject: {} as Record<string, LogEntry[]>,
+    diffByProject: {} as Record<string, Record<string, DiffResult>>,
+    lastDiffByProject: {} as Record<string, DiffResult | null>,
+    /** 已发出取消指令、但任务尚未结束的项目 */
+    cancelingByProject: {} as Record<string, boolean>,
+    /** 每个项目最近一次启动的任务参数，失败或取消后可一键重试 */
+    lastStartByProject: {} as Record<string, LastStartArgs | undefined>,
     logFilter: 'all' as LogFilter
   }),
   getters: {
-    running(state): boolean {
-      return state.state.status === 'running'
+    /** 当前项目 */
+    projectId(): string | null {
+      return useProjectStore().currentId
     },
-    filteredLogs(state): LogEntry[] {
-      switch (state.logFilter) {
+    state(): JobState {
+      const pid = useProjectStore().currentId
+      if (!pid) return { ...IDLE_STATE }
+      return this.statesByProject[pid] ?? idleFor(pid)
+    },
+    running(): boolean {
+      return this.state.status === 'running'
+    },
+    /** 当前项目正在取消收尾中 */
+    canceling(): boolean {
+      const pid = useProjectStore().currentId
+      return pid ? this.cancelingByProject[pid] === true : false
+    },
+    /** 当前项目失败或取消后，是否有可重试的上一次任务参数 */
+    canRetry(): boolean {
+      const pid = useProjectStore().currentId
+      if (!pid) return false
+      if (!this.lastStartByProject[pid]) return false
+      const status = this.state.status
+      return status === 'failed' || status === 'canceled'
+    },
+    logs(): LogEntry[] {
+      const pid = useProjectStore().currentId
+      return pid ? this.logsByProject[pid] ?? [] : []
+    },
+    filteredLogs(): LogEntry[] {
+      switch (this.logFilter) {
         case 'info':
-          return state.logs.filter((l) => l.level === 'INFO' || l.level === 'OK')
+          return this.logs.filter((l) => l.level === 'INFO' || l.level === 'OK')
         case 'warn':
-          return state.logs.filter((l) => l.level === 'WARN')
+          return this.logs.filter((l) => l.level === 'WARN')
         case 'error':
-          return state.logs.filter((l) => l.level === 'ERROR')
+          return this.logs.filter((l) => l.level === 'ERROR')
         case 'cmd':
-          return state.logs.filter((l) => l.level === 'CMD')
+          return this.logs.filter((l) => l.level === 'CMD')
         default:
-          return state.logs
+          return this.logs
       }
     },
-    statusText(state): string {
-      const s = state.state
+    statusText(): string {
+      const s = this.state
       if (s.status === 'running') {
         return s.kind === 'deploy' || s.kind === 'deploy-only'
           ? '发布中'
@@ -75,6 +133,19 @@ export const useJobStore = defineStore('job', {
       if (s.status === 'failed') return '失败'
       if (s.status === 'canceled') return '已取消'
       return '空闲'
+    },
+    /** 当前项目各环境的独立进度，key 为环境 ID */
+    targetProgress(): Record<string, TargetProgress> {
+      const pid = useProjectStore().currentId
+      return pid ? this.targetProgressByProject[pid] ?? {} : {}
+    },
+    diffByTarget(): Record<string, DiffResult> {
+      const pid = useProjectStore().currentId
+      return pid ? this.diffByProject[pid] ?? {} : {}
+    },
+    lastDiff(): DiffResult | null {
+      const pid = useProjectStore().currentId
+      return pid ? this.lastDiffByProject[pid] ?? null : null
     }
   },
   actions: {
@@ -83,24 +154,12 @@ export const useJobStore = defineStore('job', {
       bound = true
       subscriptions = [
         window.api.onLog((entry) => this.pushLog(entry)),
-        window.api.onProgress((payload: ProgressPayload) => {
-          this.state = { ...this.state, percent: payload.percent, text: payload.text }
-        }),
-        window.api.onStage((payload) => {
-          this.state = { ...this.state, stage: payload.stage }
-        }),
+        window.api.onProgress((payload) => this.applyProgress(payload)),
+        window.api.onTargetProgress((payload) => this.applyTargetProgress(payload)),
+        window.api.onStage((payload) => this.applyStage(payload)),
         window.api.onState((state) => this.applyState(state)),
-        window.api.onDiff((payload: DiffPayload) => {
-          this.lastDiff = payload.diff
-          if (payload.targetId) this.diffByTarget[payload.targetId] = payload.diff
-        }),
-        window.api.onDone(() => {
-          void this.refreshState()
-          // 主进程在写入流水记录后才派发 done，这里刷新才能看到本次记录与快照
-          const store = useProjectStore()
-          void store.loadFlows()
-          void store.loadSnapshots()
-        })
+        window.api.onDiff((payload) => this.applyDiff(payload)),
+        window.api.onDone((payload) => this.applyDone(payload))
       ]
       void this.refreshState()
     },
@@ -109,12 +168,31 @@ export const useJobStore = defineStore('job', {
       subscriptions = []
       bound = false
     },
-    async refreshState() {
-      this.state = await window.api.getJobState()
+    /** 拉取指定项目（默认当前项目）的最新状态 */
+    async refreshState(projectId?: string) {
+      const pid = projectId ?? useProjectStore().currentId
+      if (!pid) return
+      const state = await window.api.getJobState(pid)
+      this.statesByProject[pid] = state
+      if (state.targets) this.targetProgressByProject[pid] = { ...state.targets }
+      if (state.status !== 'running') this.clearCanceling(pid)
+    },
+    clearCanceling(projectId: string) {
+      if (!this.cancelingByProject[projectId]) return
+      const next = { ...this.cancelingByProject }
+      delete next[projectId]
+      this.cancelingByProject = next
     },
     applyState(state: JobState) {
-      const previousStatus = this.state.status
-      this.state = { ...state }
+      const pid = state.projectId
+      if (!pid) return
+      const previousStatus = this.statesByProject[pid]?.status
+      this.statesByProject[pid] = { ...state }
+      if (state.targets) this.targetProgressByProject[pid] = { ...state.targets }
+      if (state.status !== 'running') this.clearCanceling(pid)
+      // 只有当前项目的界面需要跟着刷新数据
+      const projectStore = useProjectStore()
+      if (pid !== projectStore.currentId) return
       if (previousStatus !== 'running') return
       if (
         state.status !== 'success' &&
@@ -123,29 +201,87 @@ export const useJobStore = defineStore('job', {
       ) {
         return
       }
-      const store = useProjectStore()
-      void store.loadFlows()
+      void projectStore.loadFlows()
       if (state.status !== 'success') return
       if (state.kind === 'build' || state.kind === 'deploy' || state.kind === 'deploy-only') {
-        void store.loadSnapshots()
+        void projectStore.loadSnapshots()
       }
       if (state.kind === 'deploy' || state.kind === 'rollback') {
-        void store.loadReleases()
+        void projectStore.loadReleases()
       }
     },
+    applyProgress(payload: ProgressPayload) {
+      const pid = payload.projectId
+      if (!pid) return
+      const previous = this.statesByProject[pid] ?? idleFor(pid)
+      this.statesByProject[pid] = {
+        ...previous,
+        percent: payload.percent,
+        text: payload.text
+      }
+    },
+    applyTargetProgress(payload: TargetProgressPayload) {
+      const pid = payload.projectId
+      if (!pid) return
+      const current = this.targetProgressByProject[pid] ?? {}
+      this.targetProgressByProject[pid] = {
+        ...current,
+        [payload.targetId]: {
+          percent: payload.percent,
+          text: payload.text,
+          status: payload.status
+        }
+      }
+    },
+    applyStage(payload: StagePayload) {
+      const pid = payload.projectId
+      if (!pid) return
+      const previous = this.statesByProject[pid] ?? idleFor(pid)
+      this.statesByProject[pid] = { ...previous, stage: payload.stage }
+    },
+    applyDiff(payload: DiffPayload) {
+      const pid = payload.projectId
+      if (!pid) return
+      this.lastDiffByProject[pid] = payload.diff
+      if (payload.targetId) {
+        this.diffByProject[pid] = {
+          ...(this.diffByProject[pid] ?? {}),
+          [payload.targetId]: payload.diff
+        }
+      }
+    },
+    applyDone(payload: JobDonePayload) {
+      const pid = payload.projectId
+      if (!pid) return
+      this.clearCanceling(pid)
+      void this.refreshState(pid)
+      // 主进程在写入流水记录后才派发 done，这里刷新才能看到本次记录与快照
+      const projectStore = useProjectStore()
+      if (pid !== projectStore.currentId) return
+      void projectStore.loadFlows()
+      void projectStore.loadSnapshots()
+    },
     pushLog(entry: LogEntry) {
-      this.logs.push(entry)
-      if (this.logs.length > 3000) this.logs.splice(0, this.logs.length - 3000)
+      const pid = entry.projectId ?? useProjectStore().currentId
+      if (!pid) return
+      const list = this.logsByProject[pid] ?? []
+      list.push(entry)
+      if (list.length > MAX_LOGS) list.splice(0, list.length - MAX_LOGS)
+      // 保持引用稳定，避免每条日志都复制整个数组
+      this.logsByProject[pid] = list
     },
     pushLocal(level: LogLevel, msg: string) {
+      const pid = useProjectStore().currentId
+      if (!pid) return
       localLogSeq += 1
-      this.logs.push({ id: -localLogSeq, ts: localTime(), level, msg })
+      this.pushLog({ id: -localLogSeq, ts: localTime(), level, msg, projectId: pid })
     },
     async start(
       kind: JobKind,
       environmentIds: string[],
       releaseName?: string,
-      snapshotId?: string
+      snapshotId?: string,
+      source?: JobSource
     ): Promise<StartJobResult> {
       const projectStore = useProjectStore()
       const projectId = projectStore.currentId
@@ -158,16 +294,51 @@ export const useJobStore = defineStore('job', {
         projectId,
         environmentIds,
         releaseName,
-        snapshotId
+        snapshotId,
+        source
       })
       if (!result.started && result.message) this.pushLocal('WARN', result.message)
+      // 新任务开始：清掉上一次各目标的进度，等待主进程重建
+      if (result.started) {
+        this.lastStartByProject = {
+          ...this.lastStartByProject,
+          [projectId]: {
+            kind,
+            environmentIds: [...environmentIds],
+            releaseName,
+            snapshotId,
+            source
+          }
+        }
+        this.targetProgressByProject[projectId] = {}
+        this.clearCanceling(projectId)
+      }
       return result
     },
+    /** 按上一次成功启动的任务参数重新执行（失败或取消后可用） */
+    async retry(): Promise<StartJobResult | undefined> {
+      const pid = useProjectStore().currentId
+      if (!pid) return undefined
+      const last = this.lastStartByProject[pid]
+      if (!last) return undefined
+      return this.start(
+        last.kind,
+        last.environmentIds,
+        last.releaseName,
+        last.snapshotId,
+        last.source
+      )
+    },
     async cancel() {
-      await window.api.cancelJob()
+      // 只取消当前项目的任务，其他项目继续执行
+      const pid = useProjectStore().currentId
+      if (!pid || this.cancelingByProject[pid]) return
+      this.cancelingByProject = { ...this.cancelingByProject, [pid]: true }
+      await window.api.cancelJob(pid)
     },
     clearLogs() {
-      this.logs = []
+      const pid = useProjectStore().currentId
+      if (pid) this.logsByProject[pid] = []
     },
     async exportLogs() {
       const content = this.logs

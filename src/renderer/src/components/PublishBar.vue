@@ -53,17 +53,23 @@ function runSnapshot(): void {
 }
 
 function runPublish(): void {
-  store.openPublishDialog('deploy')
+  store.openPublishDialog('deploy', 'local')
+}
+
+function runRemotePublish(): void {
+  store.openPublishDialog('deploy', 'remote')
+}
+
+function runRetry(): void {
+  void jobStore.retry()
 }
 
 function runRollback(): void {
-  const environmentId = store.activeEnvironmentId
-  if (!environmentId) {
+  if (!store.activeEnvironmentId) {
     jobStore.pushLocal('WARN', '请先在左侧选择一个环境')
     return
   }
-  if (!window.confirm('确定将当前环境回滚到上一个版本？')) return
-  void jobStore.start('rollback', [environmentId])
+  store.openRollbackDialog()
 }
 </script>
 
@@ -100,13 +106,47 @@ function runRollback(): void {
       >
         选快照发布
       </button>
-      <button class="btn sm warn" :disabled="busy || !store.activeEnvironmentId" @click="runRollback">
+      <button
+        class="btn sm warn"
+        :disabled="busy || !store.activeEnvironmentId"
+        title="选择远端历史版本回滚，默认上一个版本"
+        @click="runRollback"
+      >
         回滚
       </button>
       <span class="spacer"></span>
-      <button v-if="busy" class="btn sm danger" @click="jobStore.cancel()">取消</button>
-      <button class="btn primary" :disabled="busy || !project" @click="runPublish">
-        构建并发布
+      <button
+        v-if="busy"
+        class="btn sm danger"
+        :disabled="jobStore.canceling"
+        @click="jobStore.cancel()"
+      >
+        {{ jobStore.canceling ? '取消中...' : '取消' }}
+      </button>
+      <button
+        v-else-if="jobStore.canRetry"
+        class="btn sm"
+        :disabled="!project"
+        title="按上一次的任务参数重新执行"
+        @click="runRetry"
+      >
+        重试
+      </button>
+      <button
+        class="btn primary"
+        :disabled="busy || !project"
+        title="使用当前本地工作区代码构建并发布（包含未提交改动）"
+        @click="runPublish"
+      >
+        本地构建并发布
+      </button>
+      <button
+        class="btn primary"
+        :disabled="busy || !project"
+        title="拉取远程分支最新提交，在独立工作区构建并发布，不影响本地分支与未提交改动"
+        @click="runRemotePublish"
+      >
+        远程构建并发布
       </button>
     </div>
 

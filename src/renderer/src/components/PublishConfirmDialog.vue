@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import type { EnvironmentConfig } from '@shared/types'
+import type { EnvironmentConfig, GitBranchOption } from '@shared/types'
+import { resolveDeployRoot } from '@shared/paths'
 import { useProjectStore } from '../stores/project'
 import { useJobStore } from '../stores/job'
 import { profileKeyOf } from '../utils/profile'
@@ -10,9 +11,16 @@ const jobStore = useJobStore()
 
 const confirmed = ref(false)
 const busy = ref(false)
+const remoteBranches = ref<GitBranchOption[]>([])
+const remoteBranch = ref('')
+const branchLoading = ref(false)
+const branchError = ref('')
 
 const kind = computed(() => store.publishDialog.kind)
 const isSnapshotMode = computed(() => kind.value === 'deploy-only')
+const isRemoteBuild = computed(
+  () => !isSnapshotMode.value && store.publishDialog.buildMode === 'remote'
+)
 const project = computed(() => store.current)
 const snapshot = computed(
   () => store.snapshots.find((item) => item.id === store.activeSnapshotId) ?? null
@@ -56,9 +64,55 @@ const canPublish = computed(() => {
   if (!project.value) return false
   if (targets.value.length === 0) return false
   if (isSnapshotMode.value && !snapshot.value) return false
+  if (isRemoteBuild.value && !remoteBranch.value) return false
   if (needsProductionConfirm.value && !confirmed.value) return false
   return !busy.value
 })
+
+function parseBranchList(raw: string): string[] {
+  return (raw || '')
+    .split(/[,，\s]+/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+}
+
+/** 读取远程分支列表，并默认选中项目监听分支（或当前分支） */
+async function loadRemoteBranches(): Promise<void> {
+  const current = project.value
+  const projectId = store.currentId
+  if (!current || !projectId) return
+  branchLoading.value = true
+  branchError.value = ''
+  remoteBranches.value = []
+  remoteBranch.value = ''
+  try {
+    const options = await window.api.listGitBranches(projectId)
+    const remotes = options.filter((branch) => branch.source === 'remote')
+    remoteBranches.value = remotes
+    if (remotes.length === 0) {
+      branchError.value = '未找到远程分支，请确认仓库已配置远程并执行过 git fetch'
+      return
+    }
+    const configured = [
+      ...current.environments.map((env) => (env.gitBranch || '').trim()),
+      ...parseBranchList(current.gitWatch.branches)
+    ].filter(Boolean)
+    const currentBranch = options.find(
+      (branch) => branch.source === 'local' && branch.current
+    )?.name
+    const preferred =
+      configured.find((name) => remotes.some((branch) => branch.name === name)) ||
+      (currentBranch && remotes.some((branch) => branch.name === currentBranch)
+        ? currentBranch
+        : '') ||
+      remotes[0].name
+    remoteBranch.value = preferred
+  } catch (err) {
+    branchError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    branchLoading.value = false
+  }
+}
 
 watch(
   () => store.publishDialog.open,
@@ -66,13 +120,20 @@ watch(
     if (!open) return
     confirmed.value = false
     void store.loadSnapshots()
+    if (isRemoteBuild.value) void loadRemoteBranches()
   }
 )
 
 function serverOf(env: EnvironmentConfig): string {
-  const server = project.value?.targets.find((item) => item.id === env.serverId)
+  const server = store.servers.find((item) => item.id === env.serverId)
   if (!server) return '未选择服务器'
   return `${server.username}@${server.host || '未配置主机'}:${server.port}`
+}
+
+function deployRoot(env: EnvironmentConfig): string {
+  const current = project.value
+  if (!current) return env.rootDir || '未配置根目录'
+  return resolveDeployRoot(current.name, current.id, env) || '未配置根目录'
 }
 
 function envMatch(env: EnvironmentConfig): 'ok' | 'warn' | 'idle' {
@@ -91,11 +152,15 @@ async function confirm(): Promise<void> {
   if (!project.value || !canPublish.value) return
   busy.value = true
   try {
+    const source = isRemoteBuild.value
+      ? ({ mode: 'worktree', branch: remoteBranch.value } as const)
+      : undefined
     const result = await jobStore.start(
       kind.value,
       store.publishEnvironmentIds,
       undefined,
-      isSnapshotMode.value ? snapshot.value?.id : undefined
+      isSnapshotMode.value ? snapshot.value?.id : undefined,
+      source
     )
     if (result.started) store.closePublishDialog()
   } finally {
@@ -105,10 +170,16 @@ async function confirm(): Promise<void> {
 </script>
 
 <template>
-  <div v-if="store.publishDialog.open" class="overlay" @click.self="store.closePublishDialog()">
+  <div v-if="store.publishDialog.open" class="overlay">
     <div class="modal" style="width: 840px">
       <div class="modal-head">
-        {{ isSnapshotMode ? '确认发布产物快照' : '确认构建并发布' }}
+        {{
+          isSnapshotMode
+            ? '确认发布产物快照'
+            : isRemoteBuild
+              ? '确认远程构建并发布'
+              : '确认本地构建并发布'
+        }}
         <span class="x" @click="store.closePublishDialog()">×</span>
       </div>
 
@@ -122,11 +193,31 @@ async function confirm(): Promise<void> {
           <div v-if="isSnapshotMode && snapshot" class="snap-summary">
             <div class="mono snap-title">{{ snapshot.id }}</div>
             <div class="hint">
-              {{ snapshot.buildCommand || '（跳过构建）' }} · {{ snapshot.distDir }} ·
+              {{ snapshot.buildCommand || '（不执行构建）' }} · {{ snapshot.distDir }} ·
               {{ snapshot.fileCount }} 个文件 · 为
               {{ snapshot.environmentNames.join('、') || '项目默认' }} 构建
             </div>
           </div>
+
+          <template v-if="isRemoteBuild">
+            <div class="warn-box">
+              远程构建：先拉取所选远程分支的最新提交，在独立部署工作区检出并安装依赖后构建发布，
+              不影响本地分支与未提交改动。
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label>远程分支（构建其最新提交）</label>
+                <select v-model="remoteBranch" :disabled="branchLoading || busy">
+                  <option v-if="remoteBranches.length === 0" value="">
+                    {{ branchLoading ? '正在读取远程分支…' : branchError || '暂无可用远程分支' }}
+                  </option>
+                  <option v-for="branch in remoteBranches" :key="branch.name" :value="branch.name">
+                    {{ branch.name }}
+                  </option>
+                </select>
+              </div>
+            </div>
+          </template>
 
           <div class="hint" style="margin-bottom: 8px">
             勾选本次要发布的环境（默认不勾选）；未勾选的环境不会被部署。
@@ -165,7 +256,7 @@ async function confirm(): Promise<void> {
                   <b>{{ env.name }}</b>
                 </td>
                 <td class="mono">{{ serverOf(env) }}</td>
-                <td class="mono">{{ env.rootDir || '未配置根目录' }}</td>
+                <td class="mono">{{ deployRoot(env) }}</td>
                 <td>
                   <template v-if="isSnapshotMode && isSelected(env)">
                     <span class="snap-badge" :class="envMatch(env) === 'ok' ? 'ok' : 'warn'">
@@ -173,7 +264,7 @@ async function confirm(): Promise<void> {
                     </span>
                   </template>
                   <span v-else-if="!isSnapshotMode && isSelected(env)" class="snap-badge idle">
-                    重新构建
+                    {{ isRemoteBuild ? '远程构建' : '本地构建' }}
                   </span>
                   <span v-else class="hint">不参与</span>
                 </td>
@@ -215,7 +306,15 @@ async function confirm(): Promise<void> {
         <template v-else>
           <button class="btn" @click="store.closePublishDialog()">取消</button>
           <button class="btn primary" :disabled="!canPublish" @click="confirm">
-            {{ busy ? '启动中...' : isSnapshotMode ? '确认发布' : '构建并发布' }}
+            {{
+              busy
+                ? '启动中...'
+                : isSnapshotMode
+                  ? '确认发布'
+                  : isRemoteBuild
+                    ? '远程构建并发布'
+                    : '本地构建并发布'
+            }}
           </button>
         </template>
       </div>

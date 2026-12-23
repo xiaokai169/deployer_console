@@ -32,7 +32,7 @@ function openAdd(): void {
 }
 
 function openEdit(serverId: string): void {
-  const server = store.current?.targets.find((s) => s.id === serverId)
+  const server = store.servers.find((s) => s.id === serverId)
   if (!server) return
   form.value = {
     ...server,
@@ -49,12 +49,11 @@ function openEdit(serverId: string): void {
 
 /** 不保存直接测试表单里的连接信息；密码留空时使用已保存的密钥 */
 async function testDraft(): Promise<void> {
-  if (!store.current) return
   error.value = ''
   draftTest.value = null
   testingDraft.value = true
   try {
-    const result = await window.api.testServerDraft(store.current.id, {
+    const result = await window.api.testServerDraft({
       ...form.value,
       host: form.value.host.trim(),
       username: form.value.username.trim(),
@@ -116,10 +115,15 @@ async function save(): Promise<void> {
 
   busy.value = true
   try {
-    if (editingId.value) {
-      await store.updateServerConnection(editingId.value, patch)
-    } else {
-      await store.addServerFrom(createDefaultServer({ ...patch, name: patch.name }))
+    const saved = await store.saveServer(
+      editingId.value
+        ? ({ ...form.value, ...patch, id: editingId.value } as ServerConfig)
+        : createDefaultServer({ ...patch, name: patch.name })
+    )
+    // 新增的服务器直接给当前环境用上（仅在环境还没选服务器时）
+    const environment = store.activeEnvironment
+    if (!editingId.value && environment && !environment.serverId) {
+      environment.serverId = saved.id
     }
     view.value = 'list'
   } finally {
@@ -131,7 +135,7 @@ async function testServer(serverId: string): Promise<void> {
   testingId.value = serverId
   try {
     const result = await store.testServer(serverId)
-    const server = store.current?.targets.find((s) => s.id === serverId)
+    const server = store.servers.find((s) => s.id === serverId)
     jobStore.pushLocal(
       result.ok ? 'OK' : 'ERROR',
       `[${server?.name ?? '服务器'}] ${result.message}`
@@ -144,12 +148,12 @@ async function testServer(serverId: string): Promise<void> {
 async function removeServer(server: ServerConfig): Promise<void> {
   if (
     !window.confirm(
-      `确定删除服务器「${server.name}」？引用它的环境会变成「未选择服务器」。`
+      `确定删除服务器「${server.name}」？\n\n所有引用它的项目/环境都会变成「未选择服务器」，团队配置仓库若关联了它也会解除关联。`
     )
   ) {
     return
   }
-  await store.removeServer(server.id)
+  await store.deleteServer(server.id)
 }
 
 function statusClass(serverId: string): string {
@@ -160,7 +164,7 @@ function statusClass(serverId: string): string {
 </script>
 
 <template>
-  <div class="overlay" @click.self="store.closeServerDialog()">
+  <div class="overlay">
     <div class="modal" style="width: 640px">
       <div class="modal-head">
         {{ view === 'form' ? (editingId ? '修改服务器' : '添加服务器') : '服务器管理' }}
@@ -170,13 +174,11 @@ function statusClass(serverId: string): string {
       <div class="modal-body">
         <template v-if="view === 'list'">
           <div class="hint">
-            这里只保存 SSH 连接信息，可在多个项目/环境里复用。部署根目录、构建命令、保护路径等在「环境」中配置。
+            这里是全局服务器库：只保存 SSH 连接信息，配置一次即可在所有项目/环境里复用。部署根目录、构建命令、发布钩子等在「环境」中配置。
           </div>
-          <div v-if="!store.current || store.current.targets.length === 0" class="empty">
-            暂无服务器
-          </div>
+          <div v-if="store.servers.length === 0" class="empty">暂无服务器</div>
           <div
-            v-for="server in store.current?.targets || []"
+            v-for="server in store.servers"
             :key="server.id"
             class="target-card"
             style="cursor: default"

@@ -10,6 +10,21 @@ const updateStore = useUpdateStore()
 
 const operator = computed(() => projectStore.operator || '—')
 
+/** 保存状态：「保存中… / 已保存 HH:mm:ss / 保存失败」，让用户能确认配置确实落盘 */
+const saveText = computed(() => {
+  if (projectStore.saveStatus === 'saving') return '保存中…'
+  if (projectStore.saveStatus === 'error') return '保存失败'
+  if (!projectStore.lastSavedAt) return ''
+  const time = new Date(projectStore.lastSavedAt).toLocaleTimeString('zh-CN', { hour12: false })
+  return `已保存 ${time}`
+})
+
+const saveTitle = computed(() =>
+  projectStore.saveStatus === 'error'
+    ? `保存失败：${projectStore.saveError}`
+    : '配置修改后会自动保存到本机'
+)
+
 const themes = [
   { value: 'forest', label: '森林绿' },
   { value: 'ocean', label: '深海蓝' },
@@ -56,6 +71,14 @@ watch(
           {{ item.label }}
         </option>
       </select>
+    </div>
+    <div
+      v-if="saveText"
+      class="meta save-state"
+      :class="projectStore.saveStatus"
+      :title="saveTitle"
+    >
+      {{ saveText }}
     </div>
     <div class="meta">
       状态：<b class="job-status" :class="jobStore.state.status">{{ jobStore.statusText }}</b>

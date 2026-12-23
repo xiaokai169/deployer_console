@@ -39,7 +39,8 @@ export class SshClient {
   constructor(
     private readonly target: ServerConfig,
     private readonly secret: SshSecret,
-    private readonly readyTimeoutMs = 30000
+    private readonly readyTimeoutMs = 30000,
+    private readonly signal?: AbortSignal
   ) {
     this.client.on('error', () => {
       this.ready = false
@@ -51,6 +52,7 @@ export class SshClient {
   }
 
   async connect(): Promise<void> {
+    if (this.signal?.aborted) throw new Error('已取消')
     if (this.ready) return
     if (this.closed) throw new Error('SSH 连接已关闭')
 
@@ -87,9 +89,23 @@ export class SshClient {
         cleanup()
         reject(err)
       }
+      const onAbort = (): void => {
+        cleanup()
+        // 连接还没建立，没有部署锁需要保留，直接关闭即可
+        this.close()
+        reject(new Error('已取消'))
+      }
       const cleanup = (): void => {
         this.client.removeListener('ready', onReady)
         this.client.removeListener('error', onError)
+        this.signal?.removeEventListener('abort', onAbort)
+      }
+      if (this.signal) {
+        if (this.signal.aborted) {
+          reject(new Error('已取消'))
+          return
+        }
+        this.signal.addEventListener('abort', onAbort, { once: true })
       }
       this.client.once('ready', onReady)
       this.client.once('error', onError)
@@ -104,8 +120,15 @@ export class SshClient {
 
   async exec(
     command: string,
-    options: { timeoutMs?: number; onOutput?: (chunk: string, isStderr: boolean) => void } = {}
+    options: {
+      timeoutMs?: number
+      onOutput?: (chunk: string, isStderr: boolean) => void
+      /** 忽略取消信号：用于取消收尾阶段释放部署锁 */
+      ignoreSignal?: boolean
+    } = {}
   ): Promise<{ code: number; stdout: string; stderr: string }> {
+    const active = options.ignoreSignal ? undefined : this.signal
+    if (active?.aborted) throw new Error('已取消')
     const timeoutMs = options.timeoutMs ?? this.readyTimeoutMs
     return new Promise((resolve, reject) => {
       this.client.exec(command, (err, stream) => {
@@ -122,7 +145,25 @@ export class SshClient {
           if (settled) return
           settled = true
           if (timer) clearTimeout(timer)
+          active?.removeEventListener('abort', onAbort)
           fn()
+        }
+
+        const onAbort = (): void => {
+          try {
+            stream.close()
+          } catch {
+            /* ignore */
+          }
+          done(() => reject(new Error('已取消')))
+        }
+
+        if (active) {
+          if (active.aborted) {
+            onAbort()
+            return
+          }
+          active.addEventListener('abort', onAbort, { once: true })
         }
 
         if (timeoutMs > 0) {
@@ -168,10 +209,30 @@ export class SshClient {
   async upload(
     localPath: string,
     remotePath: string,
-    onProgress?: (transferred: number, total: number) => void
+    onProgress?: (transferred: number, total: number) => void,
+    signal?: AbortSignal
   ): Promise<void> {
+    const active = signal ?? this.signal
+    if (active?.aborted) throw new Error('已取消')
     const sftp = await this.sftp()
     await new Promise<void>((resolve, reject) => {
+      let settled = false
+      const finish = (fn: () => void): void => {
+        if (settled) return
+        settled = true
+        active?.removeEventListener('abort', onAbort)
+        fn()
+      }
+      // fastPut 没有取消 API，关闭 SFTP 通道即可让传输立即失败
+      const onAbort = (): void => {
+        try {
+          sftp.end()
+        } catch {
+          /* ignore */
+        }
+        finish(() => reject(new Error('已取消')))
+      }
+      if (active) active.addEventListener('abort', onAbort, { once: true })
       sftp.fastPut(
         localPath,
         remotePath,
@@ -182,15 +243,13 @@ export class SshClient {
             onProgress?.(transferred, total)
           }
         },
-        (err) => {
-          if (err) reject(err)
-          else resolve()
-        }
+        (err) => finish(() => (err ? reject(err) : resolve()))
       )
     })
   }
 
   async writeFile(remotePath: string, data: Buffer | string): Promise<void> {
+    if (this.signal?.aborted) throw new Error('已取消')
     const sftp = await this.sftp()
     await new Promise<void>((resolve, reject) => {
       sftp.writeFile(remotePath, data, (err) => {
@@ -201,6 +260,7 @@ export class SshClient {
   }
 
   async readFile(remotePath: string): Promise<Buffer> {
+    if (this.signal?.aborted) throw new Error('已取消')
     const sftp = await this.sftp()
     return new Promise<Buffer>((resolve, reject) => {
       sftp.readFile(remotePath, (err, data) => {
@@ -254,6 +314,8 @@ export class SshClient {
     signal?: AbortSignal
   ): Promise<void> {
     if (files.length === 0) return
+    const active = signal ?? this.signal
+    if (active?.aborted) throw new Error('已取消')
 
     const dirs = new Set<string>([remoteRoot])
     for (const file of files) {
@@ -261,36 +323,51 @@ export class SshClient {
     }
     const dirList = Array.from(dirs)
     for (let i = 0; i < dirList.length; i += 50) {
+      if (active?.aborted) throw new Error('已取消')
       const chunk = dirList.slice(i, i + 50).map((d) => shq(d)).join(' ')
       const res = await this.exec(`mkdir -p ${chunk}`)
       if (res.code !== 0) throw new Error(`创建远端目录失败：${res.stderr.trim() || res.code}`)
     }
 
     const sftp = await this.sftp()
-    const totalBytes = files.reduce((sum, f) => sum + f.size, 0)
-    let uploaded = 0
-    const queue = [...files]
-
-    const worker = async (): Promise<void> => {
-      while (queue.length > 0) {
-        if (signal?.aborted) throw new Error('已取消')
-        const file = queue.shift()
-        if (!file) return
-        await new Promise<void>((resolve, reject) => {
-          sftp.fastPut(file.abs, pjoin(remoteRoot, file.rel), (err) => {
-            if (err) reject(err)
-            else resolve()
-          })
-        })
-        uploaded += file.size
-        const percent = totalBytes > 0 ? Math.min(99, Math.round((uploaded / totalBytes) * 100)) : 0
-        onProgress?.(percent, file.rel)
+    // 取消时关闭 SFTP 通道，正在传输的文件会立即失败，而不是等整个文件传完
+    const onAbort = (): void => {
+      try {
+        sftp.end()
+      } catch {
+        /* ignore */
       }
     }
+    active?.addEventListener('abort', onAbort, { once: true })
+    try {
+      const totalBytes = files.reduce((sum, f) => sum + f.size, 0)
+      let uploaded = 0
+      const queue = [...files]
 
-    const workers = Array.from({ length: Math.min(4, files.length) }, () => worker())
-    await Promise.all(workers)
-    onProgress?.(100, '上传完成')
+      const worker = async (): Promise<void> => {
+        while (queue.length > 0) {
+          if (active?.aborted) throw new Error('已取消')
+          const file = queue.shift()
+          if (!file) return
+          await new Promise<void>((resolve, reject) => {
+            sftp.fastPut(file.abs, pjoin(remoteRoot, file.rel), (err) => {
+              if (err) reject(err)
+              else resolve()
+            })
+          })
+          uploaded += file.size
+          const percent =
+            totalBytes > 0 ? Math.min(99, Math.round((uploaded / totalBytes) * 100)) : 0
+          onProgress?.(percent, file.rel)
+        }
+      }
+
+      const workers = Array.from({ length: Math.min(4, files.length) }, () => worker())
+      await Promise.all(workers)
+      onProgress?.(100, '上传完成')
+    } finally {
+      active?.removeEventListener('abort', onAbort)
+    }
   }
 
   close(): void {

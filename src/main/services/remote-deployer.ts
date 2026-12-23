@@ -1,6 +1,6 @@
 import { randomBytes } from 'crypto'
 import { hostname } from 'os'
-import type { DiffResult, LogLevel, Target } from '@shared/types'
+import type { DiffResult, GitRefInfo, LogLevel, Target } from '@shared/types'
 import { pjoin, posixDirname, resolveRemote, shq } from '../utils/shell'
 import { formatBytes, toError } from '../utils/time'
 import type { SshClient } from './ssh-client'
@@ -23,11 +23,31 @@ export function remotePaths(target: Target): RemotePaths {
   }
 }
 
-function normalizeProtectPath(raw: string): string {
-  return (raw || '')
-    .replace(/\\/g, '/')
-    .replace(/^\/+/, '')
-    .replace(/\/+$/, '')
+/**
+ * 获取部署锁前确保根目录存在。
+ * 仅在环境开启「自动创建根目录」时执行；否则交给后续诊断给出明确错误。
+ */
+export async function ensureDeployRoot(
+  ssh: SshClient,
+  target: Target,
+  timeoutMs: number,
+  log: RemoteLog
+): Promise<void> {
+  const root = remotePaths(target).root
+  const exists = await ssh.exec(`test -d ${shq(root)}`, { timeoutMs })
+  if (exists.code === 0) return
+  if (!target.autoCreateRoot) return
+
+  const parent = posixDirname(root)
+  log('WARN', `根目录不存在，正在自动创建：${root}`)
+  const created = await ssh.exec(`mkdir -p ${shq(root)}`, { timeoutMs })
+  if (created.code !== 0) {
+    const detail = created.stderr.trim()
+    throw new Error(
+      `自动创建根目录失败：${root}${detail ? `（${detail}）` : ''}。请确认上级目录 ${parent} 存在且当前用户可写`
+    )
+  }
+  log('OK', `根目录已创建：${root}`)
 }
 
 const LOCK_NAME = '.deploye.lock'
@@ -73,7 +93,7 @@ async function diagnoseLockFailure(
     (await ssh.exec(command, { timeoutMs })).code === 0
 
   if (!(await exitOk(`test -d ${shq(root)}`))) {
-    return `无法获取部署锁：根目录不存在 ${root}。请先在服务器创建该目录（如 mkdir -p），或修正环境设置中的根目录。`
+    return `无法获取部署锁：根目录不存在 ${root}。请在当前环境的「根目录不存在时自动创建」开关打开后重试，或手动执行 mkdir -p ${root}。`
   }
 
   if (await exitOk(`test -e ${shq(lockPath)}`)) {
@@ -223,9 +243,11 @@ export async function acquireDeployLock(
       released = true
       clearInterval(heartbeat)
       try {
+        // 取消任务后连接仍在，用 ignoreSignal 保证锁一定能被释放，
+        // 否则残留锁会挡住下一次发布（需等待 10 分钟过期）
         await ssh.exec(
           `if [ "$(cat ${shq(tokenFile)} 2>/dev/null)" = ${shq(token)} ]; then rm -rf ${shq(lockPath)}; fi`,
-          { timeoutMs }
+          { timeoutMs, ignoreSignal: true }
         )
         log('INFO', '已释放部署锁')
       } catch (err) {
@@ -302,6 +324,50 @@ export async function getCurrentRelease(
   return result.stdout.trim()
 }
 
+export interface RemoteDeployedState {
+  commit?: string
+  branch?: string
+  release?: string
+  operator?: string
+  deployedAt?: string
+}
+
+/**
+ * 读取 current 指向版本的发布元信息（含 commit）。
+ * 自动发布据此判断目标服务器是否已在某提交上，避免多台机器重复构建发布。
+ */
+export async function readCurrentDeployed(
+  ssh: SshClient,
+  target: Target,
+  timeoutMs: number
+): Promise<RemoteDeployedState | null> {
+  const paths = remotePaths(target)
+  const result = await ssh.exec(
+    `cat "$(readlink -f ${shq(paths.current)} 2>/dev/null)/.deploy.json" 2>/dev/null || true`,
+    { timeoutMs }
+  )
+  const text = result.stdout.trim()
+  if (!text) return null
+  try {
+    const meta = JSON.parse(text) as {
+      commit?: unknown
+      branch?: unknown
+      release?: unknown
+      operator?: unknown
+      createdAt?: unknown
+    }
+    return {
+      commit: typeof meta.commit === 'string' ? meta.commit : undefined,
+      branch: typeof meta.branch === 'string' ? meta.branch : undefined,
+      release: typeof meta.release === 'string' ? meta.release : undefined,
+      operator: typeof meta.operator === 'string' ? meta.operator : undefined,
+      deployedAt: typeof meta.createdAt === 'string' ? meta.createdAt : undefined
+    }
+  } catch {
+    return null
+  }
+}
+
 export async function preflightRemote(
   ssh: SshClient,
   target: Target,
@@ -315,8 +381,21 @@ export async function preflightRemote(
   log('INFO', `检查根目录：${paths.root}`)
   const rootExists = await ssh.exec(`test -d ${shq(paths.root)}`, { timeoutMs })
   if (rootExists.code !== 0) {
-    log('ERROR', `根目录不存在：${paths.root}`)
-    errors.push(`根目录不存在：${paths.root}`)
+    if (target.autoCreateRoot) {
+      const parent = posixDirname(paths.root)
+      const parentOk = await ssh.exec(`test -d ${shq(parent)} && test -w ${shq(parent)}`, {
+        timeoutMs
+      })
+      if (parentOk.code === 0) {
+        log('WARN', `根目录不存在，发布时将自动创建：${paths.root}`)
+      } else {
+        log('ERROR', `根目录不存在，且上级目录 ${parent} 不存在或不可写，无法自动创建`)
+        errors.push(`根目录不存在，且上级目录 ${parent} 不存在或不可写`)
+      }
+    } else {
+      log('ERROR', `根目录不存在：${paths.root}（可在环境设置中开启「根目录不存在时自动创建」）`)
+      errors.push(`根目录不存在：${paths.root}（可在环境设置中开启「根目录不存在时自动创建」）`)
+    }
   } else {
     const writable = await ssh.exec(`test -w ${shq(paths.root)}`, { timeoutMs })
     if (writable.code !== 0) {
@@ -378,16 +457,24 @@ export interface DeployRemoteOptions {
   log: RemoteLog
   operator: string
   projectName: string
+  /** 本次发布对应的分支 / 提交，写入远端元信息用于跨机器去重 */
+  gitRef?: GitRefInfo
   diff?: DiffResult | null
   archiveRemotePath?: string
   skipExtract?: boolean
   onSwitched?: () => void
+  /** 取消信号：切换 current 软链前会强制检查，已取消则绝不发布上线 */
+  signal?: AbortSignal
 }
 
 export async function deployRemote(options: DeployRemoteOptions): Promise<string> {
   const { ssh, target, releaseName, timeoutMs, log } = options
+  const assertActive = (): void => {
+    if (options.signal?.aborted) throw new Error('已取消')
+  }
   const paths = remotePaths(target)
   const releaseDir = pjoin(paths.releases, releaseName)
+  assertActive()
 
   // 记录开始时 current 指向，切换前再校验，防止发布期间被其他操作改动
   const currentBefore = await getCurrentRelease(ssh, target, timeoutMs)
@@ -399,6 +486,7 @@ export async function deployRemote(options: DeployRemoteOptions): Promise<string
     log,
     '创建远端目录'
   )
+  assertActive()
 
   if (!options.skipExtract) {
     if (!options.archiveRemotePath) throw new Error('缺少待解压的压缩包')
@@ -412,6 +500,7 @@ export async function deployRemote(options: DeployRemoteOptions): Promise<string
       '解压产物'
     )
     log('OK', '解压完成')
+    assertActive()
     // 解压成功后立即删除上传包，不在服务器上保留
     try {
       const removed = await ssh.exec(`rm -f ${shq(options.archiveRemotePath)}`, { timeoutMs })
@@ -423,70 +512,7 @@ export async function deployRemote(options: DeployRemoteOptions): Promise<string
   } else {
     await execChecked(ssh, `mkdir -p ${shq(releaseDir)}`, timeoutMs, log, '创建版本目录')
   }
-
-  // 保护路径
-  for (const item of target.protectPaths || []) {
-    const rel = normalizeProtectPath(item.path)
-    if (!rel) continue
-    if (item.mode === 'skip') {
-      log('INFO', `保护路径 ${rel} 已跳过`)
-      continue
-    }
-    if (item.mode !== 'symlink') continue
-    const source = pjoin(paths.root, rel)
-    const dest = pjoin(releaseDir, rel)
-    const exists = await ssh.exec(`test -e ${shq(source)}`, { timeoutMs })
-    if (exists.code !== 0) {
-      log('WARN', `共享源 ${source} 不存在，已跳过软链`)
-      continue
-    }
-    try {
-      await execChecked(
-        ssh,
-        `rm -rf ${shq(dest)} && mkdir -p ${shq(posixDirname(dest))} && ln -sfn ${shq(source)} ${shq(dest)}`,
-        timeoutMs,
-        log,
-        `共享路径 ${rel}`
-      )
-      log('OK', `共享路径 ${rel} → ${source}`)
-    } catch (err) {
-      log('WARN', `保护路径 ${rel} 处理失败：${toError(err).message}`)
-    }
-  }
-
-  // 从上一版本复制：在切换 current 之前完成，避免线上短暂缺文件
-  const copyItems = (target.protectPaths || []).filter(
-    (item) => item.mode === 'copy' && normalizeProtectPath(item.path) !== ''
-  )
-  if (copyItems.length > 0) {
-    const previousRelease = await getCurrentRelease(ssh, target, timeoutMs)
-    if (!previousRelease) {
-      log('INFO', '首个版本，没有上一版本可复制，跳过复制项')
-    } else {
-      for (const item of copyItems) {
-        const rel = normalizeProtectPath(item.path)
-        const source = pjoin(previousRelease, rel)
-        const dest = pjoin(releaseDir, rel)
-        const exists = await ssh.exec(`test -e ${shq(source)}`, { timeoutMs })
-        if (exists.code !== 0) {
-          log('WARN', `上一版本中不存在 ${rel}，已跳过复制`)
-          continue
-        }
-        try {
-          await execChecked(
-            ssh,
-            `rm -rf ${shq(dest)} && mkdir -p ${shq(posixDirname(dest))} && cp -a ${shq(source)} ${shq(dest)}`,
-            timeoutMs,
-            log,
-            `复制 ${rel}`
-          )
-          log('OK', `已从上一版本复制 ${rel}（${previousRelease}）`)
-        } catch (err) {
-          log('WARN', `从上一版本复制 ${rel} 失败：${toError(err).message}`)
-        }
-      }
-    }
-  }
+  assertActive()
 
   // 写入版本元信息（供历史/审计读取）
   try {
@@ -495,6 +521,9 @@ export async function deployRemote(options: DeployRemoteOptions): Promise<string
       project: options.projectName,
       operator: options.operator,
       createdAt: new Date().toISOString(),
+      commit: options.gitRef?.commit,
+      branch: options.gitRef?.branch,
+      subject: options.gitRef?.subject,
       changes: options.diff
         ? { added: options.diff.added, modified: options.diff.modified, deleted: options.diff.deleted }
         : undefined
@@ -520,6 +549,7 @@ export async function deployRemote(options: DeployRemoteOptions): Promise<string
   }
 
   await runHook('发布前', target.hooks?.pre)
+  assertActive()
 
   const currentNow = await getCurrentRelease(ssh, target, timeoutMs)
   if (currentNow !== currentBefore) {
@@ -529,6 +559,9 @@ export async function deployRemote(options: DeployRemoteOptions): Promise<string
       }），已停止发布，未切换版本`
     )
   }
+
+  // 切换软链是发布的最终动作：取消后即使前面都跑完了，也不能再上线
+  assertActive()
 
   await execChecked(
     ssh,
@@ -540,7 +573,11 @@ export async function deployRemote(options: DeployRemoteOptions): Promise<string
   log('OK', `发布完成，${target.currentLink} → ${releaseDir}`)
   options.onSwitched?.()
 
+  if (options.signal?.aborted) return releaseDir
   await runHook('发布后', target.hooks?.post)
+
+  // 取消后不再做清理，把后续动作留给用户确认
+  if (options.signal?.aborted) return releaseDir
 
   // 清理旧版本与过期上传包（失败只告警）
   try {
@@ -562,10 +599,15 @@ async function cleanupReleases(
 ): Promise<void> {
   const keepCount = Math.floor(Number(keep) || 0)
   if (keepCount <= 0) return
-  const cmd = `find ${shq(releasesDir)} -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\\n' | sort -rn | tail -n +${keepCount + 1} | cut -d' ' -f2- | xargs -r rm -rf`
+  // 版本目录名即发布时间戳（YYYYMMDD-HHmmss），按名称倒序等价于按时间倒序；
+  // 不使用 GNU 专有的 find -printf / xargs -r，兼容 BusyBox、BSD 等远端
+  const cmd = `find ${shq(releasesDir)} -mindepth 1 -maxdepth 1 -type d | sort -r | tail -n +${keepCount + 1} | while IFS= read -r p; do rm -rf -- "$p" || exit 1; done`
   const result = await ssh.exec(cmd, { timeoutMs })
   if (result.code === 0) log('INFO', `已保留最近 ${keepCount} 个版本`)
-  else log('WARN', '清理旧版本失败')
+  else {
+    const detail = result.stderr.trim().split(/\r?\n/).filter(Boolean)[0]
+    log('WARN', `清理旧版本失败${detail ? `：${detail}` : `（exit ${result.code}）`}`)
+  }
 }
 
 /** 清空 uploads 下遗留的发布包（本次的包已在解压后立即删除） */
@@ -587,10 +629,12 @@ export interface RollbackRemoteOptions {
   releaseName?: string
   timeoutMs: number
   log: RemoteLog
+  signal?: AbortSignal
 }
 
 export async function rollbackRemote(options: RollbackRemoteOptions): Promise<string> {
   const { ssh, target, timeoutMs, log } = options
+  if (options.signal?.aborted) throw new Error('已取消')
   const paths = remotePaths(target)
   const current = await getCurrentRelease(ssh, target, timeoutMs)
   const releases = await listReleaseDirs(ssh, paths.releases, timeoutMs)
@@ -605,9 +649,13 @@ export async function rollbackRemote(options: RollbackRemoteOptions): Promise<st
 
   const dest = pjoin(paths.releases, chosen.name)
   if (dest === current) throw new Error('目标版本已是当前版本')
+  // 切换软链前再确认一次，避免取消后仍然回滚上线
+  if (options.signal?.aborted) throw new Error('已取消')
 
   await execChecked(ssh, `ln -sfn ${shq(dest)} ${shq(paths.current)}`, timeoutMs, log, '切换 current 软链')
   log('OK', `已回滚：${target.currentLink} → ${dest}`)
+
+  if (options.signal?.aborted) return chosen.name
 
   const hook = (target.hooks?.rollback || '').trim()
   if (hook) {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import type { GitWatchStatus, Project, WorkspaceStatus } from '@shared/types'
+import type { GitProbeResult, GitWatchStatus, Project, WorkspaceStatus } from '@shared/types'
 import { useJobStore } from '../../stores/job'
 import { useProjectStore } from '../../stores/project'
 import ToggleSwitch from '../ToggleSwitch.vue'
@@ -12,6 +12,8 @@ const status = ref<GitWatchStatus | null>(null)
 const workspace = ref<WorkspaceStatus | null>(null)
 const checking = ref(false)
 const cleaning = ref(false)
+const probing = ref(false)
+const probeResult = ref<GitProbeResult | null>(null)
 let timer: ReturnType<typeof setInterval> | undefined
 
 async function refresh(): Promise<void> {
@@ -53,6 +55,18 @@ async function checkNow(): Promise<void> {
   } finally {
     checking.value = false
     void refresh()
+  }
+}
+
+async function probeRepo(): Promise<void> {
+  if (!store.currentId) return
+  probing.value = true
+  try {
+    probeResult.value = await window.api.checkGitRepo(store.currentId)
+  } catch (err) {
+    jobStore.pushLocal('ERROR', err instanceof Error ? err.message : String(err))
+  } finally {
+    probing.value = false
   }
 }
 
@@ -113,7 +127,7 @@ onUnmounted(() => {
           <label>远程名</label>
           <input v-model="project.gitWatch.remote" class="mono" type="text" placeholder="origin" />
         </div>
-        <div class="field" style="max-width: 150px">
+        <div v-if="project.gitWatch.triggerMode === 'any'" class="field" style="max-width: 150px">
           <label>检查间隔（秒）</label>
           <input v-model.number="project.gitWatch.intervalSec" type="number" min="5" />
         </div>
@@ -135,7 +149,8 @@ onUnmounted(() => {
       </template>
 
       <div class="hint" v-if="project.gitWatch.triggerMode === 'own'">
-        只响应你在本仓库执行的 git push（依据本地 git reflog 中 "update by push" 记录），同事推送到主分支不会触发，也不需要定时 fetch。
+        监听本地 .git 中的 reflog 变化，只响应你在本仓库执行的 git push（依据 "update by push" 记录），同事推送到主分支不会触发。
+        该模式不做定时轮询、也不执行 git fetch，push 后才立即触发一次检查。
         首次开启只记录基线，不会立即发布；自动发布使用项目全部目标服务器。
       </div>
       <div class="hint" v-else>
@@ -218,7 +233,13 @@ onUnmounted(() => {
 
     <div class="group">
       <div class="group-title">监听状态</div>
-      <div class="group-desc">每 {{ Math.max(5, project.gitWatch.intervalSec || 15) }} 秒检查一次，仅应用运行期间有效。</div>
+      <div class="group-desc">
+        {{
+          project.gitWatch.triggerMode === 'any'
+            ? `每 ${Math.max(5, project.gitWatch.intervalSec || 15)} 秒检查一次，仅应用运行期间有效。`
+            : '监听本地 reflog 变化，git push 后立即检查；不做定时轮询，也不执行 fetch。仅应用运行期间有效。'
+        }}
+      </div>
 
       <div v-if="!status" class="empty">暂无状态</div>
       <template v-else>
@@ -271,6 +292,9 @@ onUnmounted(() => {
           <button class="btn sm" :disabled="checking || !project.gitWatch.enabled" @click="checkNow">
             {{ checking ? '检查中...' : '立即检查' }}
           </button>
+          <button class="btn sm" :disabled="probing" @click="probeRepo">
+            {{ probing ? '检测中...' : '仓库检测' }}
+          </button>
           <span class="hint">
             {{
               project.gitWatch.isolatedWorkspace
@@ -278,6 +302,19 @@ onUnmounted(() => {
                 : '发现新提交且当前工作区位于该提交时，会立即触发发布'
             }}
           </span>
+        </div>
+
+        <div v-if="probeResult" class="probe-result">
+          <div class="probe-summary" :class="probeResult.ok ? 'ok' : 'bad'">
+            {{ probeResult.summary }}
+          </div>
+          <div v-for="(item, index) in probeResult.items" :key="index" class="file-item">
+            <span class="badge-st" :class="item.ok ? 'a' : 'd'">
+              {{ item.ok ? '通过' : '异常' }}
+            </span>
+            <span class="fn">{{ item.label }}</span>
+            <span class="fs mono" :title="item.detail">{{ item.detail || '' }}</span>
+          </div>
         </div>
       </template>
     </div>

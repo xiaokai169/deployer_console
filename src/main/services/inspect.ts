@@ -36,13 +36,8 @@ async function connectServer(
   }
 }
 
-export async function testServerConnection(
-  projectId: string,
-  serverId: string
-): Promise<TargetTestResult> {
-  const project = configStore.getProjectRaw(projectId)
-  if (!project) return { ok: false, message: '项目不存在' }
-  const server = project.targets.find((s) => s.id === serverId)
+export async function testServerConnection(serverId: string): Promise<TargetTestResult> {
+  const server = configStore.getServer(serverId)
   if (!server) return { ok: false, message: '服务器不存在' }
   return connectServer(server, configStore.getSecret(server.id))
 }
@@ -51,10 +46,7 @@ export async function testServerConnection(
  * 测试表单里尚未保存的配置：密码/口令留空时回退到该服务器已保存的密钥，
  * 与「编辑时留空表示不修改」的保存语义保持一致。
  */
-export async function testServerDraft(
-  projectId: string,
-  draft: ServerConfig
-): Promise<TargetTestResult> {
+export async function testServerDraft(draft: ServerConfig): Promise<TargetTestResult> {
   const stored = draft.id ? configStore.getSecret(draft.id) : {}
   return connectServer(draft, {
     password: draft.password || stored.password,
@@ -71,7 +63,7 @@ export async function listEnvironmentReleases(
   const environment = project.environments.find((e) => e.id === environmentId)
   if (!environment) throw new Error('环境不存在')
   const target = runtimeTargetFor(project, environment)
-  const server = project.targets.find((s) => s.id === environment.serverId)
+  const server = configStore.getServer(environment.serverId)
   if (!server) throw new Error('环境未选择服务器')
 
   const ssh = new SshClient(server, configStore.getSecret(server.id), 20000)

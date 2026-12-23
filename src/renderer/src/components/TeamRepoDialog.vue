@@ -13,12 +13,10 @@ const jobStore = useJobStore()
 const tab = ref<'fetch' | 'publish' | 'connection'>('fetch')
 const connectionMode = ref<'target' | 'custom'>('target')
 const serverOptions = computed(() =>
-  store.projects.flatMap((project) =>
-    project.targets.map((target) => ({
-      value: target.id,
-      label: `${project.name} / ${target.name}（${target.username}@${target.host || '未配置主机'}）`
-    }))
-  )
+  store.servers.map((server) => ({
+    value: server.id,
+    label: `${server.name}（${server.username}@${server.host || '未配置主机'}）`
+  }))
 )
 const form = ref<TeamRepoConfig>({
   host: '',
@@ -36,10 +34,39 @@ const messageOk = ref(false)
 const projects = ref<TeamProjectInfo[]>([])
 const repoDir = ref('')
 const hasConnection = computed(() => Boolean(form.value.linkTargetId || form.value.host))
-const selectedFile = ref('')
+/** 获取配置：可多选，fileName 列表 */
+const selectedFiles = ref<string[]>([])
+/** 发布配置：可多选，projectId 列表 */
+const selectedProjectIds = ref<string[]>([])
 const fetchPassword = ref('')
 const publishPassword = ref('')
 const publishPassword2 = ref('')
+
+function toggleFile(fileName: string): void {
+  selectedFiles.value = selectedFiles.value.includes(fileName)
+    ? selectedFiles.value.filter((name) => name !== fileName)
+    : [...selectedFiles.value, fileName]
+}
+
+function toggleAllFiles(): void {
+  selectedFiles.value =
+    selectedFiles.value.length === projects.value.length
+      ? []
+      : projects.value.map((item) => item.fileName)
+}
+
+function toggleProject(projectId: string): void {
+  selectedProjectIds.value = selectedProjectIds.value.includes(projectId)
+    ? selectedProjectIds.value.filter((id) => id !== projectId)
+    : [...selectedProjectIds.value, projectId]
+}
+
+function toggleAllProjects(): void {
+  selectedProjectIds.value =
+    selectedProjectIds.value.length === store.projects.length
+      ? []
+      : store.projects.map((project) => project.id)
+}
 
 function close(): void {
   emit('update:open', false)
@@ -73,6 +100,10 @@ async function refreshList(quiet = false): Promise<void> {
   if (!hasConnection.value) return
   const result = await window.api.listTeamProjects()
   projects.value = result.projects
+  // 列表刷新后移除已不存在的选中项，避免提交无效文件名
+  selectedFiles.value = selectedFiles.value.filter((name) =>
+    result.projects.some((item) => item.fileName === name)
+  )
   repoDir.value = result.dir || ''
   if (!quiet || !result.ok || result.projects.length === 0) {
     messageOk.value = result.ok
@@ -112,8 +143,8 @@ async function saveAndTest(): Promise<void> {
   }
 }
 
-async function fetchProject(): Promise<void> {
-  if (!selectedFile.value) {
+async function fetchProjects(): Promise<void> {
+  if (selectedFiles.value.length === 0) {
     messageOk.value = false
     message.value = '请先选择要获取的项目'
     return
@@ -125,27 +156,43 @@ async function fetchProject(): Promise<void> {
   }
   busy.value = true
   try {
-    const result = await window.api.fetchTeamProject(selectedFile.value, fetchPassword.value)
+    // 传普通数组：Vue 响应式 Proxy 无法通过 Electron IPC 的结构化克隆
+    const result = await window.api.fetchTeamProjects([...selectedFiles.value], fetchPassword.value)
     messageOk.value = result.ok
-    message.value = result.message || (result.ok ? '已导入' : '导入失败')
-    if (result.ok && result.project) {
-      store.projects.push(result.project)
-      store.selectProject(result.project.id)
-      for (const warning of result.warnings || []) jobStore.pushLocal('WARN', warning)
-      jobStore.pushLocal('OK', `已从团队仓库导入：${result.project.name}`)
+    const failed = result.items.filter((item) => !item.ok)
+    message.value =
+      result.message +
+      (failed.length > 0
+        ? `：${failed.map((item) => `${item.name}（${item.message}）`).join('；')}`
+        : '')
+
+    const imported = result.items.filter((item) => item.ok && item.project)
+    if (imported.length > 0) {
+      await store.load()
+      for (const item of imported) {
+        for (const warning of item.warnings || []) jobStore.pushLocal('WARN', warning)
+        jobStore.pushLocal('OK', `已从团队仓库导入：${item.name}`)
+      }
+      const last = imported[imported.length - 1].project
+      if (last) store.selectProject(last.id)
+    }
+    if (result.ok) {
       fetchPassword.value = ''
+      selectedFiles.value = []
       close()
     }
+  } catch (err) {
+    messageOk.value = false
+    message.value = err instanceof Error ? err.message : String(err)
   } finally {
     busy.value = false
   }
 }
 
-async function publishProject(): Promise<void> {
-  const project = store.current
-  if (!project) {
+async function publishProjects(): Promise<void> {
+  if (selectedProjectIds.value.length === 0) {
     messageOk.value = false
-    message.value = '请先选择项目'
+    message.value = '请选择要发布的项目'
     return
   }
   if (publishPassword.value.length < 6) {
@@ -160,14 +207,27 @@ async function publishProject(): Promise<void> {
   }
   busy.value = true
   try {
-    const result = await window.api.publishTeamProject(project.id, publishPassword.value)
+    // 传普通数组：Vue 响应式 Proxy 无法通过 Electron IPC 的结构化克隆
+    const result = await window.api.publishTeamProjects(
+      [...selectedProjectIds.value],
+      publishPassword.value
+    )
     messageOk.value = result.ok
-    message.value = result.message || (result.ok ? '发布成功' : '发布失败')
+    const failed = result.items.filter((item) => !item.ok)
+    message.value =
+      result.message +
+      (failed.length > 0
+        ? `：${failed.map((item) => `${item.name}（${item.message}）`).join('；')}`
+        : '')
     if (result.ok) {
       publishPassword.value = ''
       publishPassword2.value = ''
       await refreshList(true)
+      tab.value = 'fetch'
     }
+  } catch (err) {
+    messageOk.value = false
+    message.value = err instanceof Error ? err.message : String(err)
   } finally {
     busy.value = false
   }
@@ -180,7 +240,8 @@ watch(
     void loadRepo()
     tab.value = 'fetch'
     message.value = ''
-    selectedFile.value = ''
+    selectedFiles.value = []
+    selectedProjectIds.value = store.currentId ? [store.currentId] : []
     fetchPassword.value = ''
     publishPassword.value = ''
     publishPassword2.value = ''
@@ -189,7 +250,7 @@ watch(
 </script>
 
 <template>
-  <div v-if="props.open" class="overlay" @click.self="close">
+  <div v-if="props.open" class="overlay">
     <div class="modal" style="width: 640px">
       <div class="modal-head">
         团队配置仓库
@@ -343,15 +404,31 @@ watch(
           <div v-if="!hasConnection" class="empty">
             尚未配置仓库连接<br /><b>请先到「连接设置」选择服务器或填写连接信息</b>
           </div>
-          <div v-else-if="projects.length === 0" class="empty">仓库中暂无项目</div>
+          <div v-else-if="projects.length === 0" class="empty">
+            仓库中暂无项目<br /><b>先在「发布配置」页发布当前项目，同事才能获取</b>
+            <div style="margin-top: 12px">
+              <button class="btn sm primary" @click="tab = 'publish'">去发布当前项目</button>
+            </div>
+          </div>
+          <div class="row-actions" style="justify-content: space-between; margin: 4px 0 8px">
+            <span class="hint">已选 {{ selectedFiles.length }} / {{ projects.length }}</span>
+            <button class="btn sm" :disabled="projects.length === 0" @click="toggleAllFiles">
+              {{ selectedFiles.length === projects.length ? '取消全选' : '全选' }}
+            </button>
+          </div>
+
           <div
             v-for="item in projects"
             :key="item.fileName"
             class="target-card"
-            :class="{ active: selectedFile === item.fileName }"
-            @click="selectedFile = item.fileName"
+            :class="{ active: selectedFiles.includes(item.fileName) }"
+            @click="toggleFile(item.fileName)"
           >
             <div class="tc-line">
+              <span
+                class="target-check"
+                :class="{ on: selectedFiles.includes(item.fileName) }"
+              ></span>
               <span class="tc-name">{{ item.name }}</span>
               <span class="tag">{{ item.targets ?? 0 }} 个环境</span>
             </div>
@@ -361,28 +438,51 @@ watch(
           </div>
 
           <div class="row-actions">
-            <button class="btn primary" :disabled="busy" @click="fetchProject">
-              {{ busy ? '获取中...' : '获取并导入选中项目' }}
+            <button class="btn primary" :disabled="busy" @click="fetchProjects">
+              {{
+                busy
+                  ? '获取中...'
+                  : `获取并导入选中项目${selectedFiles.length ? `（${selectedFiles.length}）` : ''}`
+              }}
             </button>
           </div>
         </template>
 
         <template v-if="tab === 'publish'">
           <div class="hint">
-            将当前项目配置发布到团队仓库。<b>不包含任何密码、密钥口令或密钥文件</b>，同事使用各自的 SSH 密钥和团队密码导入。
+            选择要发布的本地项目（可多选）。<b>不包含任何密码、密钥口令或密钥文件</b>，同事使用各自的 SSH 密钥和团队密码导入。
+          </div>
+          <div class="row-actions" style="justify-content: space-between; margin: 4px 0 8px">
+            <span class="hint">
+              已选 {{ selectedProjectIds.length }} / {{ store.projects.length }} 个项目
+            </span>
+            <button
+              class="btn sm"
+              :disabled="store.projects.length === 0"
+              @click="toggleAllProjects"
+            >
+              {{ selectedProjectIds.length === store.projects.length ? '取消全选' : '全选' }}
+            </button>
+          </div>
+          <div
+            v-for="project in store.projects"
+            :key="project.id"
+            class="target-card"
+            :class="{ active: selectedProjectIds.includes(project.id) }"
+            @click="toggleProject(project.id)"
+          >
+            <div class="tc-line">
+              <span
+                class="target-check"
+                :class="{ on: selectedProjectIds.includes(project.id) }"
+              ></span>
+              <span class="tc-name">{{ project.name }}</span>
+              <span v-if="project.id === store.currentId" class="tag">当前</span>
+              <span class="tag">{{ project.environments.length }} 个环境</span>
+            </div>
+            <div class="tc-host mono">{{ project.localPath || '未配置本地目录' }}</div>
           </div>
           <div class="field-row" style="margin-top: 12px">
-            <div class="field">
-              <label>当前项目</label>
-              <input
-                class="mono readonly"
-                type="text"
-                readonly
-                :value="store.current?.name || '未选择项目'"
-              />
-            </div>
-          </div>
-          <div class="field-row">
             <div class="field">
               <label>团队配置密码（至少 6 位）</label>
               <input v-model="publishPassword" type="password" />
@@ -393,8 +493,14 @@ watch(
             </div>
           </div>
           <div class="row-actions">
-            <button class="btn primary" :disabled="busy" @click="publishProject">
-              {{ busy ? '发布中...' : '发布当前项目' }}
+            <button class="btn primary" :disabled="busy" @click="publishProjects">
+              {{
+                busy
+                  ? '发布中...'
+                  : `发布选中项目${
+                      selectedProjectIds.length ? `（${selectedProjectIds.length}）` : ''
+                    }`
+              }}
             </button>
             <span class="hint">重名项目会覆盖仓库中的同名配置</span>
           </div>

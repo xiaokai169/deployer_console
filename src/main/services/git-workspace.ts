@@ -1,3 +1,4 @@
+import { spawn } from 'child_process'
 import { createHash } from 'crypto'
 import { promises as fs } from 'fs'
 import { isAbsolute, join, relative, resolve } from 'path'
@@ -18,6 +19,8 @@ export interface PrepareWorkspaceOptions {
   signal?: AbortSignal
   gitTimeoutMs?: number
   installTimeoutMs?: number
+  /** 工具目录（存放按 packageManager 安装的指定版本包管理器），默认位于 userData/tools */
+  toolsDir?: string
 }
 
 interface DepCache {
@@ -185,6 +188,150 @@ export async function detectPackageManager(dir: string): Promise<PackageManager 
   return null
 }
 
+interface PackageManagerSpec {
+  name: string
+  version: string
+}
+
+/** 解析 package.json 的 packageManager 字段（如 pnpm@12.11.2+sha512...） */
+async function readPackageManagerSpec(dir: string): Promise<PackageManagerSpec | null> {
+  try {
+    const pkg = JSON.parse(await fs.readFile(join(dir, 'package.json'), 'utf8')) as {
+      packageManager?: string
+    }
+    const match = /^([\w.-]+)@([^\s+]+)/.exec((pkg.packageManager ?? '').trim())
+    if (!match) return null
+    return { name: match[1], version: match[2] }
+  } catch {
+    return null
+  }
+}
+
+/** 执行 `<command> --version` 并提取版本号，失败返回 null */
+function probeVersion(command: string, cwd: string): Promise<string | null> {
+  return new Promise((resolveVersion) => {
+    let settled = false
+    let timer: NodeJS.Timeout | undefined
+    const done = (value: string | null): void => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      resolveVersion(value)
+    }
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn(`${command} --version`, {
+        cwd,
+        shell: true,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore']
+      })
+    } catch {
+      resolveVersion(null)
+      return
+    }
+    timer = setTimeout(() => {
+      child.kill()
+      done(null)
+    }, 15000)
+    let output = ''
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', (chunk: string) => {
+      output += chunk
+    })
+    child.on('error', () => done(null))
+    child.on('close', () => {
+      const match = /(\d+\.\d+\.\d+[^\s]*)/.exec(output)
+      done(match ? match[1] : null)
+    })
+  })
+}
+
+/** 找到工具目录中已安装包管理器的可执行入口 */
+async function resolveToolCommand(toolDir: string, name: string): Promise<string | null> {
+  const pkgDir = join(toolDir, 'node_modules', name)
+  if (process.platform === 'win32') {
+    const exe = join(pkgDir, `${name}.exe`)
+    if (await existsFile(exe)) return `"${exe}"`
+  } else {
+    const bin = join(pkgDir, name)
+    if (await existsFile(bin)) return `"${bin}"`
+  }
+  // pnpm 11 之前的 npm 包入口是 bin/pnpm.cjs（12 起为 bin/pnpm.mjs）
+  for (const entry of ['bin/pnpm.cjs', 'bin/pnpm.mjs']) {
+    const entryPath = join(pkgDir, entry)
+    if (await existsFile(entryPath)) return `node "${entryPath}"`
+  }
+  return null
+}
+
+async function readInstalledToolVersion(toolDir: string, name: string): Promise<string | null> {
+  try {
+    const pkg = JSON.parse(
+      await fs.readFile(join(toolDir, 'node_modules', name, 'package.json'), 'utf8')
+    ) as { version?: string }
+    return pkg.version ?? null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 按 package.json#packageManager 选择 pnpm 版本执行安装。
+ * pnpm 12 起 lockfile 为多文档 YAML，旧版 pnpm 解析会直接报
+ * ERR_PNPM_BROKEN_LOCKFILE（expected a single document in the stream），
+ * 因此版本不一致时把指定版本安装到工具目录再执行。
+ */
+async function resolvePnpmCommand(
+  dir: string,
+  manager: PackageManager,
+  options: PrepareWorkspaceOptions
+): Promise<string> {
+  const base = `${manager.command} ${manager.args.join(' ')}`
+  if (manager.name !== 'pnpm') return base
+
+  const spec = await readPackageManagerSpec(dir)
+  if (!spec || spec.name !== 'pnpm' || !spec.version) return base
+
+  const current = await probeVersion('pnpm', dir)
+  if (current === spec.version) return base
+
+  options.log(
+    'INFO',
+    `项目要求 pnpm@${spec.version}（package.json#packageManager），当前为 ${
+      current ?? '未知版本'
+    }，使用指定版本执行安装`
+  )
+
+  const toolsDir = options.toolsDir ?? resolve(dir, '..', '..', 'tools')
+  const toolDir = join(toolsDir, 'pnpm', spec.version)
+  if ((await readInstalledToolVersion(toolDir, 'pnpm')) === spec.version) {
+    const cached = await resolveToolCommand(toolDir, 'pnpm')
+    if (cached) return `${cached} ${manager.args.join(' ')}`
+  }
+
+  options.log('INFO', `安装 pnpm@${spec.version} 到工具目录...`)
+  await fs.mkdir(toolDir, { recursive: true })
+  const code = await runCommand({
+    command: `npm install --prefix "${toolDir}" pnpm@${spec.version} --no-save --no-package-lock --no-audit --no-fund --loglevel=error`,
+    cwd: dir,
+    timeoutMs: Math.max(180000, options.installTimeoutMs ?? 0),
+    signal: options.signal,
+    onLine: (line, stream) => options.log(stream === 'stderr' ? 'WARN' : 'INFO', line)
+  })
+  if (code !== 0) {
+    options.log('WARN', `安装 pnpm@${spec.version} 失败（exit ${code}），回退到系统 pnpm`)
+    return base
+  }
+  const installed = await resolveToolCommand(toolDir, 'pnpm')
+  if (!installed) {
+    options.log('WARN', `未找到 pnpm@${spec.version} 的可执行文件，回退到系统 pnpm`)
+    return base
+  }
+  options.log('OK', `已安装 pnpm@${spec.version}`)
+  return `${installed} ${manager.args.join(' ')}`
+}
+
 async function ensureDependencies(options: PrepareWorkspaceOptions): Promise<void> {
   const { dir, log, signal } = options
   const manager = await detectPackageManager(dir)
@@ -216,7 +363,15 @@ async function ensureDependencies(options: PrepareWorkspaceOptions): Promise<voi
     return
   }
 
-  const command = `${manager.command} ${manager.args.join(' ')}`
+  // pnpm 发现已有 node_modules 与当前版本/配置不一致时会弹出交互确认
+  // （The modules directory ... will be removed and reinstalled ... Proceed?），
+  // 无人值守下直接清掉旧目录，让它从全局 store 重新链接，避免触发提示。
+  if (manager.name === 'pnpm' && nodeModulesReady) {
+    log('INFO', '清理旧的 node_modules，避免 pnpm 交互式确认')
+    await removeDir(join(dir, 'node_modules'))
+  }
+
+  const command = await resolvePnpmCommand(dir, manager, options)
   log('CMD', command)
   options.progress?.(0.75, `安装依赖（${manager.name}）...`)
   const code = await runCommand({
@@ -245,6 +400,56 @@ async function ensureDependencies(options: PrepareWorkspaceOptions): Promise<voi
  * 准备部署工作区：不使用用户当前分支，而是把指定提交检出到独立 worktree。
  * 全程不影响原仓库的工作区和分支。
  */
+export interface RemoteBranchCommit {
+  ok: boolean
+  branch?: string
+  commit?: string
+  /** git fetch 失败时回退本地远程跟踪引用，附带提示 */
+  warning?: string
+  message?: string
+}
+
+/**
+ * 手动远程构建：拉取远程分支并解析其最新提交。
+ * fetch 失败时回退到本地已有的远程跟踪引用；分支不存在才算失败。
+ */
+export async function resolveRemoteBranchCommit(
+  repoPath: string,
+  remote: string,
+  branch: string
+): Promise<RemoteBranchCommit> {
+  const name = (branch || '').trim()
+  if (!name || name.startsWith('-') || /[\s\x00-\x1f]/.test(name)) {
+    return { ok: false, message: '请选择有效的远程分支' }
+  }
+  if (!repoPath) return { ok: false, message: '请先配置本地项目目录' }
+  const repoRoot = await gitTopLevel(repoPath)
+  if (!repoRoot) {
+    return { ok: false, message: '本地项目目录不是 Git 仓库，无法执行远程构建' }
+  }
+  const remoteName = (remote || 'origin').trim() || 'origin'
+  const fetch = await runGit(repoRoot, ['fetch', remoteName, '--prune'], 120000)
+  const ref = `refs/remotes/${remoteName}/${name}`
+  const resolved = await runGit(repoRoot, ['rev-parse', '--verify', '--quiet', ref], 20000)
+  const sha = resolved.stdout.trim()
+  if (!resolved.ok || !/^[0-9a-f]{7,64}$/i.test(sha)) {
+    return {
+      ok: false,
+      message: fetch.ok
+        ? `未找到远程分支 ${remoteName}/${name}`
+        : `未找到远程分支 ${remoteName}/${name}，且 git fetch 失败：${lastLine(fetch.stderr)}`
+    }
+  }
+  return {
+    ok: true,
+    branch: name,
+    commit: sha,
+    warning: fetch.ok
+      ? undefined
+      : `git fetch ${remoteName} 失败（${lastLine(fetch.stderr)}），使用本地已有的远程分支提交`
+  }
+}
+
 export async function prepareWorkspace(options: PrepareWorkspaceOptions): Promise<void> {
   const repoRoot = await gitTopLevel(options.repoPath)
   if (!repoRoot) throw new Error('本地项目目录不是 Git 仓库，无法创建部署工作区')

@@ -1,6 +1,6 @@
 {
   "name": "deploye",
-  "version": "0.1.0",
+  "version": "0.4.0",
   "private": true,
   "description": "Deploye - 项目发布控制台",
   "main": "./out/main/index.js",
@@ -17,7 +17,7 @@
     "typecheck": "vue-tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json",
     "dist": "electron-vite build && electron-builder --publish never",
     "dist:win": "electron-vite build && electron-builder --win nsis --publish never",
-    "release:win": "electron-vite build && electron-builder --win nsis --publish always"
+    "release:win": "node scripts/release.mjs"
   },
   "dependencies": {
     "archiver": "^7.0.1",

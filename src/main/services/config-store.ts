@@ -5,6 +5,7 @@ import type {
   EnvironmentConfig,
   FlowRecord,
   Manifest,
+  NotifyConfig,
   Project,
   ReleaseRecord,
   ServerConfig,
@@ -12,6 +13,7 @@ import type {
 } from '@shared/types'
 import {
   normalizeEnvironment,
+  normalizeNotifyConfig,
   normalizeProject,
   normalizeServer,
   nowIso
@@ -25,6 +27,8 @@ export interface TargetSecret {
 
 interface PersistedData {
   version: number
+  /** 全局服务器库：所有项目/环境共用同一份连接配置 */
+  servers: ServerConfig[]
   projects: Project[]
   secrets: Record<string, TargetSecret>
   manifests: Record<string, Manifest>
@@ -38,10 +42,13 @@ interface PersistedData {
   /** 团队配置仓库连接（本机专用，不含密码明文） */
   teamRepo?: TeamRepoConfig
   teamRepoSecret?: TargetSecret
+  /** 钉钉群机器人通知（本机专用） */
+  notify?: NotifyConfig
 }
 
 const EMPTY_DATA: PersistedData = {
-  version: 1,
+  version: 2,
+  servers: [],
   projects: [],
   secrets: {},
   manifests: {},
@@ -57,6 +64,24 @@ export function manifestKey(projectId: string, targetId: string): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
+}
+
+/**
+ * 合并「已持久化的全局服务器」与「从旧项目配置中收集到的服务器」。
+ * 同 id 以已持久化的为准；id 保持不变，secrets / environment.serverId 才能继续对上。
+ */
+function mergeServerList(stored: unknown, collected: ServerConfig[]): ServerConfig[] {
+  const map = new Map<string, ServerConfig>()
+  if (Array.isArray(stored)) {
+    for (const item of stored) {
+      if (!isRecord(item) || typeof item.id !== 'string') continue
+      map.set(item.id, normalizeServer(item as Partial<ServerConfig>))
+    }
+  }
+  for (const server of collected) {
+    if (!map.has(server.id)) map.set(server.id, server)
+  }
+  return Array.from(map.values())
 }
 
 export class ConfigStore {
@@ -81,9 +106,15 @@ export class ConfigStore {
         const rawProjects = Array.isArray(parsed.projects)
           ? (parsed.projects as Partial<Project>[])
           : []
-        const projects = rawProjects.map((project) => normalizeProject(project))
+        // 旧版把服务器内嵌在每个项目里；收集起来提升为全局服务器库（id 保持不变）
+        const collectedServers: ServerConfig[] = []
+        const projects = rawProjects.map((project) =>
+          normalizeProject(project, collectedServers)
+        )
+        if (!Array.isArray(parsed.servers)) migrated = true
         this.data = {
-          version: 1,
+          version: 2,
+          servers: mergeServerList(parsed.servers, collectedServers),
           projects,
           secrets: isRecord(parsed.secrets) ? (parsed.secrets as Record<string, TargetSecret>) : {},
           manifests: isRecord(parsed.manifests) ? (parsed.manifests as Record<string, Manifest>) : {},
@@ -100,6 +131,9 @@ export class ConfigStore {
             : undefined,
           teamRepoSecret: isRecord(parsed.teamRepoSecret)
             ? (parsed.teamRepoSecret as TargetSecret)
+            : undefined,
+          notify: isRecord(parsed.notify)
+            ? normalizeNotifyConfig(parsed.notify as Partial<NotifyConfig>)
             : undefined
         }
 
@@ -137,6 +171,7 @@ export class ConfigStore {
       }
       this.data = {
         ...EMPTY_DATA,
+        servers: [],
         projects: [],
         secrets: {},
         manifests: {},
@@ -160,26 +195,99 @@ export class ConfigStore {
       .then(async () => {
         const tmp = `${file}.tmp`
         await fs.writeFile(tmp, payload, 'utf8')
+        // 覆盖前保留上一版，任何意外覆盖都能找回（失败不影响主写入）
+        try {
+          await fs.copyFile(file, `${file}.bak`)
+        } catch {
+          /* 首次写入或备份失败时忽略 */
+        }
         await fs.rename(tmp, file)
       })
     return this.writeQueue
   }
 
   private toClient(project: Project): Project {
+    return project
+  }
+
+  private toClientServer(server: ServerConfig): ServerConfig {
     return {
-      ...project,
-      targets: project.targets.map((server) => ({
-        ...server,
-        password: undefined,
-        passphrase: undefined,
-        hasPassword: Boolean(this.data.secrets[server.id]?.password),
-        hasPassphrase: Boolean(this.data.secrets[server.id]?.passphrase)
-      }))
+      ...server,
+      password: undefined,
+      passphrase: undefined,
+      hasPassword: Boolean(this.data.secrets[server.id]?.password),
+      hasPassphrase: Boolean(this.data.secrets[server.id]?.passphrase)
     }
   }
 
   listProjects(): Project[] {
     return this.data.projects.map((p) => this.toClient(p))
+  }
+
+  /** 全局服务器库（脱敏：只回传是否已保存密码/口令） */
+  listServers(): ServerConfig[] {
+    return this.data.servers.map((server) => this.toClientServer(server))
+  }
+
+  getServersRaw(): ServerConfig[] {
+    return this.data.servers
+  }
+
+  /** 环境引用到的服务器（去重后按服务器库顺序返回） */
+  getServersForProject(project: Project): ServerConfig[] {
+    const ids = new Set(
+      project.environments.map((environment) => environment.serverId).filter(Boolean)
+    )
+    return this.data.servers.filter((server) => ids.has(server.id))
+  }
+
+  async saveServer(input: ServerConfig): Promise<ServerConfig> {
+    const index = this.data.servers.findIndex((server) => server.id === input.id)
+    const existing = index >= 0 ? this.data.servers[index] : undefined
+    this.storeServerSecret(input)
+    const server = normalizeServer({ ...(existing || {}), ...input })
+    if (index >= 0) this.data.servers[index] = server
+    else this.data.servers.push(server)
+    await this.persist()
+    return this.toClientServer(server)
+  }
+
+  /** 批量写入服务器（导入 / 团队配置拉取），密码字段会被加密保存 */
+  async addServers(servers: ServerConfig[]): Promise<void> {
+    for (const input of servers) {
+      this.storeServerSecret(input)
+      const index = this.data.servers.findIndex((server) => server.id === input.id)
+      const server = normalizeServer(input)
+      if (index >= 0) this.data.servers[index] = server
+      else this.data.servers.push(server)
+    }
+    await this.persist()
+  }
+
+  /**
+   * 删除全局服务器：同时清理所有项目环境对它的引用、团队配置仓库的关联以及本机密钥。
+   * 项目本身不受影响，只是引用它的环境会变成「未选择服务器」。
+   */
+  async deleteServer(serverId: string): Promise<void> {
+    this.data.servers = this.data.servers.filter((server) => server.id !== serverId)
+    delete this.data.secrets[serverId]
+    for (const project of this.data.projects) {
+      for (const environment of project.environments) {
+        if (environment.serverId === serverId) environment.serverId = ''
+      }
+    }
+    if (this.data.teamRepo?.linkTargetId === serverId) {
+      this.data.teamRepo = { ...this.data.teamRepo, linkTargetId: undefined }
+    }
+    await this.persist()
+  }
+
+  private storeServerSecret(server: ServerConfig): void {
+    if (!server.password && !server.passphrase) return
+    const secret = { ...(this.data.secrets[server.id] || {}) }
+    if (server.password) secret.password = encryptSecret(server.password)
+    if (server.passphrase) secret.passphrase = encryptSecret(server.passphrase)
+    this.data.secrets[server.id] = secret
   }
 
   getProjectRaw(id: string): Project | undefined {
@@ -247,8 +355,19 @@ export class ConfigStore {
     return this.getTeamRepo() as TeamRepoConfig
   }
 
-  getServer(projectId: string, serverId: string): ServerConfig | undefined {
-    return this.getProjectRaw(projectId)?.targets.find((s) => s.id === serverId)
+  getNotifyConfig(): NotifyConfig {
+    return normalizeNotifyConfig(this.data.notify ?? {})
+  }
+
+  async saveNotifyConfig(input: NotifyConfig): Promise<NotifyConfig> {
+    this.data.notify = normalizeNotifyConfig(input)
+    await this.persist()
+    return this.getNotifyConfig()
+  }
+
+  getServer(serverId: string): ServerConfig | undefined {
+    if (!serverId) return undefined
+    return this.data.servers.find((server) => server.id === serverId)
   }
 
   getEnvironment(projectId: string, environmentId: string): EnvironmentConfig | undefined {
@@ -260,30 +379,16 @@ export class ConfigStore {
     const index = this.data.projects.findIndex((p) => p.id === input.id)
     const createdAt = index >= 0 ? this.data.projects[index].createdAt : input.createdAt || now
 
-    for (const server of input.targets) {
-      const existing = this.data.secrets[server.id] || {}
-      const next: TargetSecret = { ...existing }
-      if (server.password) next.password = encryptSecret(server.password)
-      if (server.passphrase) next.passphrase = encryptSecret(server.passphrase)
-      if (next.password || next.passphrase) this.data.secrets[server.id] = next
-    }
-
+    // 服务器连接独立存储在全局服务器库，项目只保存环境对它的引用（serverId）
     const project: Project = {
-      ...input,
+      ...normalizeProject(input),
       createdAt,
       updatedAt: now,
-      targets: input.targets.map((server) => normalizeServer(server)),
       environments: input.environments.map((env) => normalizeEnvironment(env))
     }
 
     if (index >= 0) this.data.projects[index] = project
     else this.data.projects.push(project)
-
-    // 清理已删除服务器的密钥
-    const validIds = new Set(this.data.projects.flatMap((p) => p.targets.map((s) => s.id)))
-    for (const key of Object.keys(this.data.secrets)) {
-      if (!validIds.has(key)) delete this.data.secrets[key]
-    }
 
     await this.persist()
     return this.toClient(project)

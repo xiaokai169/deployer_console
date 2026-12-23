@@ -12,10 +12,15 @@ export function effectiveProfile(
   environment?: EnvironmentConfig | null
 ): EffectiveProfile {
   const override = environment?.build
+  const distDir = (override?.distDir || '').trim() || project.build.distDir
+  // 与主进程保持一致：成品模式忽略所有构建命令与环境变量
+  if (project.build.mode === 'artifact') {
+    return { buildCommand: '', distDir, envVars: '' }
+  }
   return {
     buildCommand:
       (override?.buildCommand || '').trim() || (project.build.buildCommand || '').trim(),
-    distDir: (override?.distDir || '').trim() || project.build.distDir,
+    distDir,
     envVars: override?.envVars || ''
   }
 }

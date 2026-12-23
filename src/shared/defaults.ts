@@ -1,4 +1,4 @@
-import type { EnvironmentConfig, Project, ServerConfig } from './types'
+import type { EnvironmentConfig, NotifyConfig, Project, ServerConfig } from './types'
 
 export function uid(): string {
   const c = globalThis.crypto
@@ -40,11 +40,13 @@ export function createDefaultEnvironment(
     releasesDir: 'releases',
     currentLink: 'current',
     keepVersions: 5,
-    protectPaths: [],
     hooks: { pre: '', post: '', rollback: '' },
     build: { buildCommand: '', distDir: '', envVars: '' },
     gitBranch: '',
     autoDeploy: true,
+    autoCreateRoot: false,
+    projectSubDir: false,
+    projectSubDirName: '',
     ...overrides
   }
 }
@@ -63,12 +65,14 @@ export function createDefaultProject(name = '新项目', overrides: Partial<Proj
       maxMB: 500
     },
     build: {
+      mode: 'source',
       buildCommand: 'npm run build',
       distDir: 'dist',
       package: true,
       archiveName: '{name}-{timestamp}.tar.gz',
       transfer: 'sftp',
-      stagingDir: 'tmp/deploy-staging'
+      stagingDir: 'tmp/deploy-staging',
+      autoVersion: true
     },
     strategy: {
       failPolicy: 'stop',
@@ -89,11 +93,23 @@ export function createDefaultProject(name = '新项目', overrides: Partial<Proj
       keepWorkspace: true,
       copyPaths: ''
     },
-    targets: [],
     environments: [createDefaultEnvironment('测试环境'), createDefaultEnvironment('生产环境')],
     createdAt: now,
     updatedAt: now,
     ...overrides
+  }
+}
+
+export function createDefaultNotifyConfig(): NotifyConfig {
+  return { enabled: false, webhook: '', secret: '' }
+}
+
+export function normalizeNotifyConfig(input: Partial<NotifyConfig> = {}): NotifyConfig {
+  const base = createDefaultNotifyConfig()
+  return {
+    enabled: input.enabled === true,
+    webhook: typeof input.webhook === 'string' ? input.webhook.trim() : base.webhook,
+    secret: typeof input.secret === 'string' ? input.secret.trim() : base.secret
   }
 }
 
@@ -138,9 +154,13 @@ export function normalizeServer(input: Partial<ServerConfig>): ServerConfig {
 
 export function normalizeEnvironment(input: Partial<EnvironmentConfig>): EnvironmentConfig {
   const base = createDefaultEnvironment(input.name || '新环境')
+  // 兼容旧配置：保护路径功能已移除，读取时丢弃，避免被原样写回
+  const { protectPaths: _legacyProtectPaths, ...rest } = input as Partial<EnvironmentConfig> &
+    Record<string, unknown>
+  const source = rest as Partial<EnvironmentConfig>
   return {
     ...base,
-    ...input,
+    ...source,
     id: input.id || base.id,
     name: input.name || base.name,
     serverId: input.serverId || '',
@@ -149,21 +169,35 @@ export function normalizeEnvironment(input: Partial<EnvironmentConfig>): Environ
     releasesDir: input.releasesDir || base.releasesDir,
     currentLink: input.currentLink || base.currentLink,
     keepVersions: Number(input.keepVersions) || base.keepVersions,
-    protectPaths: input.protectPaths || [],
     hooks: { ...base.hooks, ...(input.hooks || {}) },
     build: { ...base.build, ...(input.build || {}) },
     gitBranch: input.gitBranch || '',
-    autoDeploy: input.autoDeploy !== false
+    autoDeploy: input.autoDeploy !== false,
+    autoCreateRoot: input.autoCreateRoot === true,
+    projectSubDir: input.projectSubDir === true,
+    projectSubDirName: input.projectSubDirName || ''
   }
 }
 
-export function normalizeProject(input: Partial<Project>): Project {
+/**
+ * 归一化项目配置。
+ * @param serverSink 传入数组时，旧数据中内嵌的服务器（project.targets / 旧 target）会被收集到这里，
+ *                   供调用方合并进全局服务器库。
+ */
+export function normalizeProject(
+  input: Partial<Project>,
+  serverSink?: ServerConfig[]
+): Project {
   const base = createDefaultProject(input.name || '未命名项目')
   // 兼容旧配置：上传包有效期已移除，压缩包改为解压后立即删除
   const buildInput = { ...(input.build || {}) } as Partial<Project['build']> & {
     retentionHours?: number
   }
   delete buildInput.retentionHours
+  // 构建方式：仅接受已知值，旧配置默认按源码构建处理
+  if (buildInput.mode !== 'artifact' && buildInput.mode !== 'source') {
+    buildInput.mode = 'source'
+  }
   // 兼容旧配置：操作员不再手工配置，改为运行时读取 git user.name
   const strategyInput = { ...(input.strategy || {}) } as Partial<Project['strategy']> & {
     operator?: string
@@ -177,13 +211,14 @@ export function normalizeProject(input: Partial<Project>): Project {
 
   const raw = input as Partial<Project> & { environments?: unknown; targets?: unknown }
   const hasNewSchema = Array.isArray(raw.environments)
-  let targets: ServerConfig[]
+  const embeddedServers: ServerConfig[] = []
   let environments: EnvironmentConfig[]
 
   if (hasNewSchema) {
-    targets = (Array.isArray(raw.targets) ? raw.targets : []).map((server) =>
-      normalizeServer(server as Partial<ServerConfig>)
-    )
+    // 兼容旧版：服务器曾内嵌在 project.targets 中，收集后交由全局服务器库统一管理
+    for (const server of Array.isArray(raw.targets) ? raw.targets : []) {
+      embeddedServers.push(normalizeServer(server as Partial<ServerConfig>))
+    }
     environments = (raw.environments as Partial<EnvironmentConfig>[]).map((env, index) =>
       normalizeEnvironment({ name: `环境 ${index + 1}`, ...env })
     )
@@ -191,14 +226,12 @@ export function normalizeProject(input: Partial<Project>): Project {
     // 旧结构：target = 服务器 + 部署配置，拆分为服务器连接 + 环境
     const legacyTargets = (Array.isArray(raw.targets) ? raw.targets : []) as LegacyTarget[]
     if (legacyTargets.length === 0) {
-      targets = []
       environments = base.environments
     } else {
-      targets = []
       environments = []
       for (const legacy of legacyTargets) {
         const server = normalizeServer({ ...legacy, id: uid() })
-        targets.push(server)
+        embeddedServers.push(server)
         environments.push(
           normalizeEnvironment({
             id: legacy.id || uid(),
@@ -209,7 +242,6 @@ export function normalizeProject(input: Partial<Project>): Project {
             releasesDir: legacy.releasesDir,
             currentLink: legacy.currentLink,
             keepVersions: legacy.keepVersions,
-            protectPaths: legacy.protectPaths,
             hooks: legacy.hooks,
             build: legacy.build,
             gitBranch: legacy.gitBranch,
@@ -220,15 +252,21 @@ export function normalizeProject(input: Partial<Project>): Project {
     }
   }
 
+  if (serverSink && embeddedServers.length > 0) serverSink.push(...embeddedServers)
+
+  // 丢弃旧结构里的 targets，避免被原样写回配置文件
+  const { targets: _legacyTargets, ...rest } = input as Partial<Project> & {
+    targets?: unknown
+  }
+
   return {
     ...base,
-    ...input,
+    ...rest,
     type,
     validation: { ...base.validation, ...(input.validation || {}) },
     build: { ...base.build, ...buildInput },
     strategy: { ...base.strategy, ...strategyInput },
     gitWatch: { ...base.gitWatch, ...(input.gitWatch || {}) },
-    targets,
     environments
   }
 }

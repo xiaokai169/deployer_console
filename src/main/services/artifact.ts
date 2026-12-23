@@ -14,12 +14,14 @@ function toPosix(value: string): string {
   return value.split(sep).join('/')
 }
 
-export async function walkFiles(root: string): Promise<WalkedFile[]> {
+export async function walkFiles(root: string, signal?: AbortSignal): Promise<WalkedFile[]> {
   const result: WalkedFile[] = []
 
   const visit = async (dir: string): Promise<void> => {
+    if (signal?.aborted) throw new Error('已取消')
     const entries = await fs.readdir(dir, { withFileTypes: true })
     for (const entry of entries) {
+      if (signal?.aborted) throw new Error('已取消')
       const abs = join(dir, entry.name)
       if (entry.isDirectory()) {
         await visit(abs)
@@ -45,10 +47,15 @@ export function hashFile(abs: string): Promise<string> {
   })
 }
 
-export async function buildManifest(root: string, files?: WalkedFile[]): Promise<Manifest> {
-  const list = files ?? (await walkFiles(root))
+export async function buildManifest(
+  root: string,
+  files?: WalkedFile[],
+  signal?: AbortSignal
+): Promise<Manifest> {
+  const list = files ?? (await walkFiles(root, signal))
   const manifest: Manifest = {}
   for (const file of list) {
+    if (signal?.aborted) throw new Error('已取消')
     manifest[file.rel] = { size: file.size, hash: await hashFile(file.abs) }
   }
   return manifest
@@ -63,9 +70,11 @@ export interface ValidationOutcome {
 
 export async function validateArtifacts(
   distDir: string,
-  config: ValidationConfig
+  config: ValidationConfig,
+  signal?: AbortSignal
 ): Promise<ValidationOutcome> {
   const errors: string[] = []
+  if (signal?.aborted) throw new Error('已取消')
   const exists = await fs
     .stat(distDir)
     .then((s) => s.isDirectory())
@@ -80,7 +89,7 @@ export async function validateArtifacts(
     }
   }
 
-  const files = await walkFiles(distDir)
+  const files = await walkFiles(distDir, signal)
   const fileCount = files.length
   const totalBytes = files.reduce((sum, f) => sum + f.size, 0)
 

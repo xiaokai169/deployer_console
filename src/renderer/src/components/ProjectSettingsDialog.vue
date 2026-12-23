@@ -12,19 +12,15 @@ const project = computed(() => store.current)
 
 const tabs: Array<{ key: SettingsTab; label: string; desc: string }> = [
   { key: 'basic', label: '基本信息', desc: '名称、类型、本地路径、产物校验' },
-  { key: 'build', label: '构建与打包', desc: '构建命令、产物目录、传输方式' },
+  { key: 'build', label: '构建与打包', desc: '构建方式、产物目录、传输方式' },
   { key: 'strategy', label: '发布策略', desc: '失败策略、并发、超时、重试' },
   { key: 'autodeploy', label: 'Git 自动发布', desc: '监听分支、工作区、依赖安装' },
-  { key: 'servers', label: '服务器', desc: 'SSH 连接池，可被多个环境复用' }
+  { key: 'servers', label: '服务器', desc: '全局服务器库，所有项目/环境共用' }
 ]
 </script>
 
 <template>
-  <div
-    v-if="store.projectSettingsOpen"
-    class="overlay"
-    @click.self="store.closeProjectSettings()"
-  >
+  <div v-if="store.projectSettingsOpen" class="overlay">
     <div class="modal settings-modal" style="width: 900px">
       <div class="modal-head">
         项目设置{{ project ? ` · ${project.name}` : '' }}
@@ -55,13 +51,13 @@ const tabs: Array<{ key: SettingsTab; label: string; desc: string }> = [
 
             <div v-show="store.projectSettingsTab === 'servers'">
               <div class="group">
-                <div class="group-title">服务器连接</div>
+                <div class="group-title">服务器库</div>
                 <div class="group-desc">
-                  只保存 SSH 连接信息，可在多个环境里复用；部署目录与构建配置在环境设置里。
+                  全局服务器库，配置一次即可被所有项目/环境引用；部署目录与构建配置在环境设置里。
                 </div>
-                <div v-if="project.targets.length === 0" class="empty">暂无服务器</div>
+                <div v-if="store.servers.length === 0" class="empty">暂无服务器</div>
                 <div
-                  v-for="server in project.targets"
+                  v-for="server in store.servers"
                   :key="server.id"
                   class="target-card"
                   style="cursor: default"

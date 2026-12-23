@@ -16,7 +16,7 @@ async function close(): Promise<void> {
 </script>
 
 <template>
-  <div v-if="store.open" class="overlay" @click.self="close">
+  <div v-if="store.open" class="overlay">
     <div class="modal" style="width: 520px">
       <div class="modal-head">
         版本更新

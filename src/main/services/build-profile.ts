@@ -15,10 +15,15 @@ export interface BuildGroup {
 /** 环境级构建配置优先，留空继承项目默认 */
 export function profileFor(project: Project, environment?: EnvironmentConfig): BuildProfile {
   const override = environment?.build
+  const distDir = (override?.distDir || '').trim() || project.build.distDir
+  // 成品模式不执行任何构建命令，环境级构建命令与环境变量一并忽略
+  if (project.build.mode === 'artifact') {
+    return { buildCommand: '', distDir, envVars: '' }
+  }
   return {
     buildCommand:
       (override?.buildCommand || '').trim() || (project.build.buildCommand || '').trim(),
-    distDir: (override?.distDir || '').trim() || project.build.distDir,
+    distDir,
     envVars: override?.envVars || ''
   }
 }
