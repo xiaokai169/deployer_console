@@ -48,7 +48,8 @@ const statusLabels: Record<JobStatus, string> = {
 
 const triggerLabels: Record<JobTrigger, string> = {
   manual: '手动',
-  auto: '自动'
+  auto: '自动',
+  queue: '队列'
 }
 
 interface EnvChip {

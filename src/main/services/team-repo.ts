@@ -23,6 +23,8 @@ const DEFAULT_DIR = '.deploye-config'
 
 interface ShareMeta {
   name: string
+  /** 稳定标识（= slugify(name)，与共享文件名一致），跨机器匹配发布任务用 */
+  key?: string
   publisher?: string
   publishedAt?: string
   targets?: number
@@ -35,14 +37,14 @@ interface ShareFile {
   payload: EncryptedPayload
 }
 
-interface RepoConnection {
+export interface RepoConnection {
   server: ServerConfig
   secret: SshSecret
   label: string
 }
 
 /** 解析仓库连接：优先复用已配置的服务器，其次使用自定义连接 */
-function resolveRepoConnection(config: TeamRepoConfig): RepoConnection {
+export function resolveRepoConnection(config: TeamRepoConfig): RepoConnection {
   if (config.linkTargetId) {
     const server = configStore.getServer(config.linkTargetId)
     if (server) {
@@ -67,7 +69,7 @@ function resolveRepoConnection(config: TeamRepoConfig): RepoConnection {
   return { server, secret: configStore.getTeamRepoSecret(), label: '自定义连接' }
 }
 
-function requireRepoConfig(): { config: TeamRepoConfig; connection: RepoConnection } {
+export function requireRepoConfig(): { config: TeamRepoConfig; connection: RepoConnection } {
   const config = configStore.getTeamRepo()
   if (!config?.linkTargetId && !config?.host) {
     throw new Error('请先配置团队配置仓库连接')
@@ -75,7 +77,7 @@ function requireRepoConfig(): { config: TeamRepoConfig; connection: RepoConnecti
   return { config, connection: resolveRepoConnection(config) }
 }
 
-async function resolveBaseDir(ssh: SshClient, baseDir: string): Promise<string> {
+export async function resolveBaseDir(ssh: SshClient, baseDir: string): Promise<string> {
   const raw = (baseDir || DEFAULT_DIR).trim()
   if (raw.startsWith('/')) return raw.replace(/\/+$/, '') || '/'
   const home = (await ssh.exec('printf %s "$HOME"')).stdout.trim()
@@ -84,7 +86,7 @@ async function resolveBaseDir(ssh: SshClient, baseDir: string): Promise<string> 
   return pjoin(home, rel)
 }
 
-function slugify(name: string): string {
+export function slugify(name: string): string {
   return (
     (name || 'project')
       .replace(/[\\/:*?"<>|\s]+/g, '-')
@@ -221,6 +223,7 @@ export async function publishTeamProject(
   const servers = stripServerCredentials(configStore.getServersForProject(project))
   const meta: ShareMeta = {
     name: shared.name,
+    key: slugify(shared.name),
     publisher: await resolveOperator(project),
     publishedAt: new Date().toISOString(),
     targets: shared.environments.length
@@ -288,6 +291,7 @@ export async function fetchTeamProject(
     if (!data?.project) return { ok: false, message: '配置内容为空' }
 
     const { project, servers } = buildImportedProject(data.project, undefined, data.servers)
+    project.teamKey = parsed.meta.key || safeName.replace(/\.json$/i, '')
     const warnings = await collectImportWarnings(project, servers)
     await configStore.addServers(servers)
     const saved = await configStore.saveProject(project)
@@ -340,6 +344,7 @@ export async function publishTeamProjects(
         const servers = stripServerCredentials(configStore.getServersForProject(project))
         const meta: ShareMeta = {
           name: shared.name,
+          key: slugify(shared.name),
           publisher: await resolveOperator(project),
           publishedAt: new Date().toISOString(),
           targets: shared.environments.length
@@ -440,6 +445,7 @@ export async function fetchTeamProjects(
           continue
         }
         const { project, servers } = buildImportedProject(data.project, undefined, data.servers)
+        project.teamKey = parsed.meta.key || safeName.replace(/\.json$/i, '')
         const warnings = await collectImportWarnings(project, servers)
         await configStore.addServers(servers)
         const saved = await configStore.saveProject(project)

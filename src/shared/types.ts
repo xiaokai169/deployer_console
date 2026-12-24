@@ -170,14 +170,16 @@ export interface Project {
    * 服务器本身不再保存在项目内，配置一次即可被多个项目复用。
    */
   environments: EnvironmentConfig[]
+  /** 团队配置仓库中的稳定标识（共享文件名 slug），用于跨机器匹配发布任务 */
+  teamKey?: string
   createdAt: string
   updatedAt: string
 }
 
 export type JobKind = 'preflight' | 'build' | 'deploy' | 'deploy-only' | 'rollback'
 export type JobStatus = 'idle' | 'running' | 'success' | 'failed' | 'canceled'
-/** 任务触发方式：界面手动发起，或 Git 自动发布触发 */
-export type JobTrigger = 'manual' | 'auto'
+/** 任务触发方式：界面手动发起、Git 自动发布触发，或发布任务队列领取触发 */
+export type JobTrigger = 'manual' | 'auto' | 'queue'
 
 /** 用于溯源的 Git 信息：本次发布构建的是哪条分支、哪个提交 */
 export interface GitRefInfo {
@@ -661,6 +663,156 @@ export interface JobDonePayload {
   projectId?: string
 }
 
+/* -------------------------------------------------------------------------- */
+/* 发布任务（分布式任务清单）                                                   */
+/* -------------------------------------------------------------------------- */
+
+/** 任务状态：发布（待领取）→ 执行中 → 完成 / 失败 */
+export type PublishTaskStatus = 'published' | 'running' | 'success' | 'failed'
+
+export interface PublishTaskTarget {
+  environmentName: string
+  /** resolveDeployRoot 后的部署根目录绝对路径 */
+  rootDir: string
+  serverHost?: string
+  serverUser?: string
+}
+
+/** 任务由谁、以何种方式发送 */
+export interface PublishTaskSender {
+  operator: string
+  hostname: string
+  machineId?: string
+  /** local = 本地发送（本机直接执行）；remote = 远程发送（写入配置服务器清单） */
+  sendMode: 'local' | 'remote'
+}
+
+/** 接收范围：公开发，或指定某个已登记的客户端 */
+export interface PublishTaskAssignee {
+  type: 'public' | 'specific'
+  agentId?: string
+  operator?: string
+  hostname?: string
+}
+
+export interface PublishTaskRunner {
+  agentId?: string
+  operator: string
+  hostname: string
+  claimedAt: string
+  /** 执行期间定时刷新，用于失联判断 */
+  lastHeartbeatAt?: string
+}
+
+export interface PublishTaskResult {
+  releaseName?: string
+  commit?: string
+  message?: string
+  skipped?: string[]
+}
+
+export interface PublishTask {
+  version: 1
+  id: string
+  projectKey: string
+  projectName: string
+  branch: string
+  commit?: string
+  targets: PublishTaskTarget[]
+  status: PublishTaskStatus
+  sender: PublishTaskSender
+  /** 任务保存在哪个服务器（配置仓库所在服务器 + 目录） */
+  storedOn: {
+    configServer: string
+    host: string
+    repoDir: string
+  }
+  assignee: PublishTaskAssignee
+  requestedAt: string
+  updatedAt: string
+  note?: string
+  runner?: PublishTaskRunner
+  finishedAt?: string
+  result?: PublishTaskResult
+}
+
+/** 已开启「任务领取」的客户端登记 */
+export interface QueueAgent {
+  agentId: string
+  operator: string
+  hostname: string
+  machineId?: string
+  pollIntervalSec: number
+  lastSeenAt: string
+  version?: string
+  projectKeys?: string[]
+}
+
+export interface TaskListFile {
+  version: 1
+  updatedAt: string
+  tasks: PublishTask[]
+}
+
+export interface AgentsFile {
+  version: 1
+  updatedAt: string
+  agents: QueueAgent[]
+}
+
+export interface QueueListenerConfig {
+  enabled: boolean
+  /** 拉取间隔（秒） */
+  intervalSec: number
+}
+
+export interface PublishTaskEnqueuePayload {
+  projectId: string
+  environmentIds: string[]
+  branch: string
+  commit?: string
+  note?: string
+  sendMode: 'local' | 'remote'
+  assigneeType: 'public' | 'specific'
+  /** 指定客户端时必填：agents.json 中的 agentId */
+  assigneeAgentId?: string
+}
+
+export interface PublishTaskEnqueueResult {
+  ok: boolean
+  message: string
+  task?: PublishTask
+}
+
+/** 本机对某条任务的执行匹配结果 */
+export interface LocalTaskMatch {
+  ok: boolean
+  reason?: string
+  projectId?: string
+  projectName?: string
+  environmentIds?: string[]
+  details: Array<{ environmentName: string; ok: boolean; reason?: string }>
+}
+
+export interface PublishQueueSnapshot {
+  ok: boolean
+  message?: string
+  /** 服务器任务清单（远程发送） */
+  tasks: PublishTask[]
+  /** 服务器已登记的领取客户端 */
+  agents: QueueAgent[]
+  /** 本机信息 */
+  local: {
+    machineId: string
+    agentId: string
+    operator: string
+    hostname: string
+    listener: QueueListenerConfig
+  }
+  /** 本机任务记录（本地发送） */
+  localTasks: PublishTask[]
+}
+
 export interface DeployeApi {
   listProjects(): Promise<Project[]>
   saveProject(project: Project): Promise<Project>
@@ -682,6 +834,15 @@ export interface DeployeApi {
   publishTeamProjects(projectIds: string[], password: string): Promise<TeamBatchResult>
   /** 批量从团队仓库获取并导入多个项目配置 */
   fetchTeamProjects(fileNames: string[], password: string): Promise<TeamBatchResult>
+  /** 发布任务（分布式任务清单）：读取任务清单 / 在线执行端 / 本机任务 */
+  getQueueState(): Promise<PublishQueueSnapshot>
+  /** 保存「开启任务领取」开关与拉取间隔 */
+  saveQueueListener(config: QueueListenerConfig): Promise<QueueListenerConfig>
+  /** 创建发布任务（本地发送或远程发送） */
+  enqueuePublishTask(payload: PublishTaskEnqueuePayload): Promise<PublishTaskEnqueueResult>
+  /** 计算当前客户端对某条任务的本地可执行性（不落盘） */
+  previewTaskLocal(taskId: string): Promise<LocalTaskMatch>
+  onQueueChanged(cb: () => void): number
   pickDirectory(): Promise<string | null>
   pickKeyFile(): Promise<string | null>
   testServer(serverId: string): Promise<TargetTestResult>

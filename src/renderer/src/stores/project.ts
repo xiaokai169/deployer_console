@@ -56,6 +56,9 @@ export const useProjectStore = defineStore('projects', {
       kind: 'deploy' as JobKind,
       buildMode: 'local' as PublishBuildMode
     },
+    /** 发布任务（分布式任务清单）相关弹窗 */
+    publishTaskDialogOpen: false,
+    queueDialogOpen: false,
     operator: '',
     loaded: false,
     saving: false,
@@ -209,6 +212,18 @@ export const useProjectStore = defineStore('projects', {
     },
     closePublishDialog() {
       this.publishDialog = { open: false, kind: 'deploy', buildMode: 'local' }
+    },
+    openPublishTaskDialog() {
+      this.publishTaskDialogOpen = true
+    },
+    closePublishTaskDialog() {
+      this.publishTaskDialogOpen = false
+    },
+    openQueueDialog() {
+      this.queueDialogOpen = true
+    },
+    closeQueueDialog() {
+      this.queueDialogOpen = false
     },
     async loadSnapshots() {
       if (!this.currentId) {

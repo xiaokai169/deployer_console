@@ -154,7 +154,9 @@ function buildJobMessage(payload: JobNotifyPayload): { title: string; text: stri
     if (ref) lines.push(`> 分支：${ref}${payload.gitRef.dirty ? '（含未提交改动）' : ''}`)
     if (payload.gitRef.subject) lines.push(`> 提交：${truncate(payload.gitRef.subject, 120)}`)
   }
-  lines.push(`> 触发：${payload.trigger === 'auto' ? 'Git 自动' : '手动'}`)
+  lines.push(
+    `> 触发：${payload.trigger === 'auto' ? 'Git 自动' : payload.trigger === 'queue' ? '队列' : '手动'}`
+  )
   lines.push(`> 耗时：${formatDuration(payload.startedAt, payload.finishedAt)}`)
   lines.push(`> 时间：${formatLocalTime(payload.finishedAt)}`)
 

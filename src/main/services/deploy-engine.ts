@@ -69,6 +69,14 @@ interface BuildArtifacts {
   snapshotCommit?: string
 }
 
+/** 任务结束时回传给队列等内部调用方的结果 */
+export interface JobCompletion {
+  status: JobStatus
+  message: string
+  releaseName?: string
+  gitRef?: GitRefInfo
+}
+
 interface BuildOptions {
   base: number
   span: number
@@ -119,10 +127,13 @@ export class DeployEngine {
   private readonly projectId: string
   private readonly jobId: string
   private readonly onFinished?: () => void
+  private readonly onComplete?: (completion: JobCompletion) => void
   private state: JobState
   private controller: AbortController | null = null
   private sender: WebContents | null = null
   private logSeq = 0
+  /** 本次发布生成的版本名（供队列执行器写入任务结果） */
+  private lastReleaseName?: string
   /** 本次任务产生或使用的快照，用于写入流水记录 */
   private lastSnapshotId?: string
   /** 本次构建对应的分支 / 提交，用于流水溯源 */
@@ -144,10 +155,16 @@ export class DeployEngine {
    * 每个项目一个独立实例：状态、日志序号、进度与取消控制器都互不共享，
    * 因此不同项目的任务可以真正并行；同一项目由注册表保证串行。
    */
-  constructor(options: { projectId: string; jobId: string; onFinished?: () => void }) {
+  constructor(options: {
+    projectId: string
+    jobId: string
+    onFinished?: () => void
+    onComplete?: (completion: JobCompletion) => void
+  }) {
     this.projectId = options.projectId
     this.jobId = options.jobId
     this.onFinished = options.onFinished
+    this.onComplete = options.onComplete
     this.state = {
       kind: null,
       status: 'idle',
@@ -371,6 +388,12 @@ export class DeployEngine {
       this.controller = null
       this.sender = null
       this.onFinished?.()
+      this.onComplete?.({
+        status,
+        message: finalMessage,
+        releaseName: this.lastReleaseName,
+        gitRef: this.gitRef
+      })
     }
   }
 
@@ -586,7 +609,11 @@ export class DeployEngine {
     // 自动发布去重：构建前先确认目标服务器是否已在该提交上，避免多台机器重复构建发布
     let activeEnvironments = environments
     const commit = this.gitRef?.commit
-    if (this.state.trigger === 'auto' && commit && !snapshotId) {
+    if (
+      (this.state.trigger === 'auto' || this.state.trigger === 'queue') &&
+      commit &&
+      !snapshotId
+    ) {
       const pending = await this.filterPendingEnvironments(project, environments, commit, signal)
       if (pending.length === 0) {
         const short = commit.slice(0, 8)
@@ -623,6 +650,7 @@ export class DeployEngine {
       groups = groupEnvironments(project, activeEnvironments)
     }
     const releaseName = releaseTimestamp()
+    this.lastReleaseName = releaseName
     const timeoutMs = (project.strategy.timeoutSec || 300) * 1000
     const concurrency = Math.max(1, project.strategy.concurrency || 1)
     const retries = Math.max(0, project.strategy.retries || 0)
@@ -884,7 +912,10 @@ export class DeployEngine {
       )
 
       // 并发兜底：拿到锁后再次确认，避免两台机器同时通过预检后重复部署同一提交
-      if (this.state.trigger === 'auto' && this.gitRef?.commit) {
+      if (
+        (this.state.trigger === 'auto' || this.state.trigger === 'queue') &&
+        this.gitRef?.commit
+      ) {
         const deployed = await readCurrentDeployed(ssh, target, timeoutMs)
         if (deployed?.commit === this.gitRef.commit) {
           const by = [deployed.operator, deployed.deployedAt].filter(Boolean).join(' ')
@@ -1488,7 +1519,11 @@ class DeployEngineRegistry {
     return this.jobs.size > 0
   }
 
-  async start(payload: JobStartPayload, sender: WebContents | null): Promise<StartJobResult> {
+  async start(
+    payload: JobStartPayload,
+    sender: WebContents | null,
+    options?: { onComplete?: (completion: JobCompletion) => void }
+  ): Promise<StartJobResult> {
     if (this.jobs.has(payload.projectId)) {
       return { started: false, message: '该项目已有任务正在执行，请等待结束或先取消' }
     }
@@ -1500,7 +1535,8 @@ class DeployEngineRegistry {
         if (this.jobs.get(payload.projectId) !== engine) return
         this.jobs.delete(payload.projectId)
         this.lastStates.set(payload.projectId, engine.getState())
-      }
+      },
+      onComplete: options?.onComplete
     })
     this.jobs.set(payload.projectId, engine)
     try {

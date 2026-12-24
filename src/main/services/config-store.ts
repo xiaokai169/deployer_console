@@ -7,6 +7,8 @@ import type {
   Manifest,
   NotifyConfig,
   Project,
+  PublishTask,
+  QueueListenerConfig,
   ReleaseRecord,
   ServerConfig,
   TeamRepoConfig
@@ -15,8 +17,10 @@ import {
   normalizeEnvironment,
   normalizeNotifyConfig,
   normalizeProject,
+  normalizeQueueListenerConfig,
   normalizeServer,
-  nowIso
+  nowIso,
+  uid
 } from '@shared/defaults'
 import { decryptSecret, encryptSecret } from './secrets'
 
@@ -44,6 +48,12 @@ interface PersistedData {
   teamRepoSecret?: TargetSecret
   /** 钉钉群机器人通知（本机专用） */
   notify?: NotifyConfig
+  /** 本机稳定标识：发布任务里用于区分发送方 / 领取方 */
+  machineId?: string
+  /** 发布任务领取（监听）配置 */
+  queueListener?: QueueListenerConfig
+  /** 本机任务记录（本地发送的发布任务） */
+  localTasks?: PublishTask[]
 }
 
 const EMPTY_DATA: PersistedData = {
@@ -134,8 +144,19 @@ export class ConfigStore {
             : undefined,
           notify: isRecord(parsed.notify)
             ? normalizeNotifyConfig(parsed.notify as Partial<NotifyConfig>)
+            : undefined,
+          machineId:
+            typeof parsed.machineId === 'string' && parsed.machineId
+              ? parsed.machineId
+              : undefined,
+          queueListener: isRecord(parsed.queueListener)
+            ? normalizeQueueListenerConfig(parsed.queueListener as Partial<QueueListenerConfig>)
+            : undefined,
+          localTasks: Array.isArray(parsed.localTasks)
+            ? (parsed.localTasks as PublishTask[])
             : undefined
         }
+        if (!this.data.machineId) migrated = true
 
         // 旧结构迁移：target 拆分为「服务器 + 环境」，密钥从旧 target id 移到新服务器 id
         for (let index = 0; index < rawProjects.length; index += 1) {
@@ -180,7 +201,9 @@ export class ConfigStore {
         gitStates: {},
         gitTriggerModes: {}
       }
+      migrated = true
     }
+    if (!this.data.machineId) this.data.machineId = uid()
     this.loaded = true
     // 旧结构迁移后立即落盘，避免每次启动重新生成服务器 ID
     if (migrated) await this.persist()
@@ -363,6 +386,35 @@ export class ConfigStore {
     this.data.notify = normalizeNotifyConfig(input)
     await this.persist()
     return this.getNotifyConfig()
+  }
+
+  /** 本机稳定标识（首次加载时生成并持久化） */
+  getMachineId(): string {
+    if (!this.data.machineId) this.data.machineId = uid()
+    return this.data.machineId
+  }
+
+  getQueueListener(): QueueListenerConfig {
+    return normalizeQueueListenerConfig(this.data.queueListener ?? {})
+  }
+
+  async saveQueueListener(input: QueueListenerConfig): Promise<QueueListenerConfig> {
+    this.data.queueListener = normalizeQueueListenerConfig(input)
+    await this.persist()
+    return this.getQueueListener()
+  }
+
+  /** 本机任务记录（本地发送的发布任务），按发起时间倒序 */
+  getLocalTasks(): PublishTask[] {
+    return [...(this.data.localTasks ?? [])]
+  }
+
+  async saveLocalTask(task: PublishTask): Promise<void> {
+    const list = (this.data.localTasks ?? []).filter((item) => item.id !== task.id)
+    list.unshift(task)
+    list.sort((a, b) => (b.requestedAt || '').localeCompare(a.requestedAt || ''))
+    this.data.localTasks = list.slice(0, 200)
+    await this.persist()
   }
 
   getServer(serverId: string): ServerConfig | undefined {

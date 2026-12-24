@@ -71,6 +71,10 @@ function runRollback(): void {
   }
   store.openRollbackDialog()
 }
+
+function runPublishTask(): void {
+  store.openPublishTaskDialog()
+}
 </script>
 
 <template>
@@ -113,6 +117,14 @@ function runRollback(): void {
         @click="runRollback"
       >
         回滚
+      </button>
+      <button
+        class="btn sm"
+        :disabled="!project"
+        title="创建发布任务，由具备该项目配置、仓库与凭据的在线客户端领取执行"
+        @click="runPublishTask"
+      >
+        发布任务
       </button>
       <span class="spacer"></span>
       <button

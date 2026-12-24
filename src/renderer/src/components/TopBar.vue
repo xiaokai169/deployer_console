@@ -2,10 +2,12 @@
 import { computed, ref, watch } from 'vue'
 import { useProjectStore } from '../stores/project'
 import { useJobStore } from '../stores/job'
+import { useQueueStore } from '../stores/queue'
 import { useUpdateStore } from '../stores/update'
 
 const projectStore = useProjectStore()
 const jobStore = useJobStore()
+const queueStore = useQueueStore()
 const updateStore = useUpdateStore()
 
 const operator = computed(() => projectStore.operator || '—')
@@ -55,6 +57,16 @@ watch(
     <div class="logo">Deploy<span>Console</span></div>
     <div class="spacer"></div>
     <button
+      class="queue-chip"
+      :class="{ active: queueStore.activeCount > 0 }"
+      title="发布任务面板：任务清单、在线执行端与任务领取设置"
+      @click="projectStore.openQueueDialog()"
+    >
+      <span class="queue-chip-dot"></span>
+      <span>发布任务</span>
+      <b v-if="queueStore.activeCount">{{ queueStore.activeCount }}</b>
+    </button>
+    <button
       class="update-chip"
       :class="updateStore.tone"
       :title="updateStore.state?.message || '检查更新'"
@@ -86,3 +98,41 @@ watch(
     <div class="meta">操作员：<b>{{ operator }}</b></div>
   </div>
 </template>
+
+<style scoped>
+.queue-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 13px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-dim);
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.queue-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.queue-chip b {
+  font-weight: 600;
+  color: var(--accent);
+}
+.queue-chip.active b {
+  color: var(--warn);
+}
+.queue-chip-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  flex-shrink: 0;
+}
+.queue-chip.active .queue-chip-dot {
+  background: var(--warn);
+}
+</style>

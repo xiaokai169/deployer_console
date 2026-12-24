@@ -4,6 +4,7 @@ import { join } from 'path'
 import { registerIpc } from './ipc'
 import { configStore } from './services/config-store'
 import { gitWatcher } from './services/git-watcher'
+import { taskListener } from './services/task-listener'
 import { updateService } from './services/update-service'
 
 let mainWindow: BrowserWindow | null = null
@@ -78,6 +79,7 @@ if (!gotTheLock) {
     registerIpc()
     createWindow()
     gitWatcher.start()
+    taskListener.start()
     updateService.init(pushUpdateState)
 
     app.on('activate', () => {
@@ -87,6 +89,7 @@ if (!gotTheLock) {
 
   app.on('before-quit', () => {
     gitWatcher.stop()
+    taskListener.stop()
     updateService.stop()
   })
 

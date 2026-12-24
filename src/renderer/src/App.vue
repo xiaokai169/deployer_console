@@ -15,12 +15,16 @@ import RollbackDialog from './components/RollbackDialog.vue'
 import UpdateDialog from './components/UpdateDialog.vue'
 import TeamRepoDialog from './components/TeamRepoDialog.vue'
 import NotifyDialog from './components/NotifyDialog.vue'
+import PublishTaskDialog from './components/PublishTaskDialog.vue'
+import PublishQueueDialog from './components/PublishQueueDialog.vue'
 import { useProjectStore } from './stores/project'
 import { useJobStore } from './stores/job'
+import { useQueueStore } from './stores/queue'
 import { useUpdateStore } from './stores/update'
 
 const projectStore = useProjectStore()
 const jobStore = useJobStore()
+const queueStore = useQueueStore()
 const updateStore = useUpdateStore()
 const teamOpen = ref(false)
 const notifyOpen = ref(false)
@@ -120,6 +124,7 @@ watch(
 
 onMounted(async () => {
   jobStore.bind()
+  queueStore.bind()
   void updateStore.bind()
   window.addEventListener('resize', onWindowResize)
   window.addEventListener('blur', stopLogResize)
@@ -128,6 +133,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   jobStore.unbind()
+  queueStore.unbind()
   updateStore.unbind()
   window.removeEventListener('resize', onWindowResize)
   window.removeEventListener('blur', stopLogResize)
@@ -184,5 +190,7 @@ onUnmounted(() => {
     <UpdateDialog />
     <TeamRepoDialog v-model:open="teamOpen" />
     <NotifyDialog v-model:open="notifyOpen" />
+    <PublishTaskDialog v-if="projectStore.publishTaskDialogOpen" />
+    <PublishQueueDialog v-if="projectStore.queueDialogOpen" />
   </div>
 </template>

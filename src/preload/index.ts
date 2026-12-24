@@ -82,6 +82,11 @@ const api: DeployeApi = {
     ipcRenderer.invoke('teamRepo:publishBatch', projectIds, password),
   fetchTeamProjects: (fileNames, password) =>
     ipcRenderer.invoke('teamRepo:fetchBatch', fileNames, password),
+  getQueueState: () => ipcRenderer.invoke('queue:getState'),
+  saveQueueListener: (config) => ipcRenderer.invoke('queue:saveListener', config),
+  enqueuePublishTask: (payload) => ipcRenderer.invoke('queue:enqueue', payload),
+  previewTaskLocal: (taskId) => ipcRenderer.invoke('queue:previewLocal', taskId),
+  onQueueChanged: (cb) => subscribe('queue:changed', cb),
   startJob: (payload) => ipcRenderer.invoke('job:start', payload),
   cancelJob: (projectId) => ipcRenderer.invoke('job:cancel', projectId),
   getJobState: (projectId) => ipcRenderer.invoke('job:state', projectId),

@@ -1,4 +1,10 @@
-import type { EnvironmentConfig, NotifyConfig, Project, ServerConfig } from './types'
+import type {
+  EnvironmentConfig,
+  NotifyConfig,
+  Project,
+  QueueListenerConfig,
+  ServerConfig
+} from './types'
 
 export function uid(): string {
   const c = globalThis.crypto
@@ -110,6 +116,23 @@ export function normalizeNotifyConfig(input: Partial<NotifyConfig> = {}): Notify
     enabled: input.enabled === true,
     webhook: typeof input.webhook === 'string' ? input.webhook.trim() : base.webhook,
     secret: typeof input.secret === 'string' ? input.secret.trim() : base.secret
+  }
+}
+
+export function createDefaultQueueListenerConfig(): QueueListenerConfig {
+  return { enabled: false, intervalSec: 15 }
+}
+
+export function normalizeQueueListenerConfig(
+  input: Partial<QueueListenerConfig> = {}
+): QueueListenerConfig {
+  const base = createDefaultQueueListenerConfig()
+  const interval = Number(input.intervalSec)
+  return {
+    enabled: input.enabled === true,
+    intervalSec: Number.isFinite(interval)
+      ? Math.min(300, Math.max(3, Math.round(interval)))
+      : base.intervalSec
   }
 }
 
