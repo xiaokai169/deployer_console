@@ -219,7 +219,7 @@ export interface AgentsFile {
 
 ### 6.2 创建发布任务（发起方）
 
-1. 选择项目 → 目标环境（可多个）→ 分支（默认环境 `gitBranch` / 项目主分支）→ commit 可选。
+1. 选择项目 → 目标环境（可多个）→ 备注；发布分支按项目配置推导（所选环境 `gitBranch` → 项目 `gitWatch.branches` 第一项 → 本机当前分支），无需手选；commit 自动取本地跟踪分支。
 2. 选择**发送方式**：本地发送 / 远程发送。
 3. 选择**接收范围**：公开发 / 指定客户端（下拉来自对应服务器 `agents.json` 中在线的登记项）。
 4. 记录 `sender`（operator、hostname、machineId、sendMode）与 `storedOn`（配置服务器信息 + repoDir）。

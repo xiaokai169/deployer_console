@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import type { GitBranchOption } from '@shared/types'
 import { useProjectStore } from '../stores/project'
 import { useQueueStore } from '../stores/queue'
 
@@ -10,10 +9,6 @@ const queueStore = useQueueStore()
 const project = computed(() => store.current)
 const environments = computed(() => project.value?.environments ?? [])
 
-const branches = ref<GitBranchOption[]>([])
-const branch = ref('')
-const branchLoading = ref(false)
-const branchError = ref('')
 const selectedEnvIds = ref<string[]>([])
 const note = ref('')
 const sendMode = ref<'local' | 'remote'>('remote')
@@ -38,52 +33,11 @@ const onlineAgents = computed(() => {
 const canSubmit = computed(() => {
   if (!project.value) return false
   if (selectedEnvIds.value.length === 0) return false
-  if (!branch.value.trim()) return false
   if (sendMode.value === 'remote' && assigneeType.value === 'specific' && !assigneeAgentId.value) {
     return false
   }
   return !submitting.value
 })
-
-function parseBranchList(raw: string): string[] {
-  return (raw || '')
-    .split(/[,，\s]+/)
-    .map((item) => item.trim())
-    .filter(Boolean)
-}
-
-async function loadBranches(): Promise<void> {
-  const current = project.value
-  const projectId = store.currentId
-  if (!current || !projectId) return
-  branchLoading.value = true
-  branchError.value = ''
-  branches.value = []
-  try {
-    const remotes = await window.api.listRemoteBranches(projectId)
-    branches.value = remotes
-    if (remotes.length === 0) {
-      branchError.value = '未找到远程分支，请先在 Git 面板刷新远程'
-    }
-    const configured = [
-      ...current.environments
-        .filter((env) => selectedEnvIds.value.includes(env.id))
-        .map((env) => (env.gitBranch || '').trim()),
-      ...current.environments.map((env) => (env.gitBranch || '').trim()),
-      ...parseBranchList(current.gitWatch.branches)
-    ].filter(Boolean)
-    const preferred =
-      configured.find((name) => remotes.some((item) => item.name === name)) ||
-      remotes[0]?.name ||
-      configured[0] ||
-      ''
-    if (!branch.value) branch.value = preferred
-  } catch (err) {
-    branchError.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    branchLoading.value = false
-  }
-}
 
 function defaultEnvironmentIds(): string[] {
   if (store.publishEnvironmentIds.length > 0) return [...store.publishEnvironmentIds]
@@ -101,9 +55,7 @@ watch(
     sendMode.value = 'remote'
     assigneeType.value = 'public'
     assigneeAgentId.value = ''
-    branch.value = ''
     selectedEnvIds.value = defaultEnvironmentIds()
-    void loadBranches()
     void queueStore.refresh()
   }
 )
@@ -132,10 +84,6 @@ async function submit(): Promise<void> {
     setNotice('请至少选择一个目标环境', false)
     return
   }
-  if (!branch.value.trim()) {
-    setNotice('请填写要发布的分支', false)
-    return
-  }
   if (sendMode.value === 'remote' && assigneeType.value === 'specific' && !assigneeAgentId.value) {
     setNotice('请选择要指定的客户端', false)
     return
@@ -145,7 +93,6 @@ async function submit(): Promise<void> {
     const result = await queueStore.enqueue({
       projectId: current.id,
       environmentIds: selectedEnvIds.value,
-      branch: branch.value.trim(),
       note: note.value.trim() || undefined,
       sendMode: sendMode.value,
       assigneeType: sendMode.value === 'remote' ? assigneeType.value : 'public',
@@ -217,21 +164,8 @@ function agentLabel(agent: { operator: string; hostname: string; agentId: string
             </div>
           </div>
 
-          <div class="field-row">
-            <div class="field">
-              <label>发布分支</label>
-              <input
-                v-model="branch"
-                list="pt-branch-options"
-                class="mono"
-                type="text"
-                :placeholder="branchLoading ? '正在读取远程分支…' : '例如 main'"
-              />
-              <datalist id="pt-branch-options">
-                <option v-for="item in branches" :key="item.name" :value="item.name" />
-              </datalist>
-              <div v-if="branchError" class="hint">{{ branchError }}</div>
-            </div>
+          <div class="hint" style="margin-bottom: 12px">
+            发布分支按项目配置自动确定：所选环境的自动发布分支 → 项目监听分支 → 本机当前分支。
           </div>
 
           <div class="field-row">

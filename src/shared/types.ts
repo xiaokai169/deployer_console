@@ -769,7 +769,8 @@ export interface QueueListenerConfig {
 export interface PublishTaskEnqueuePayload {
   projectId: string
   environmentIds: string[]
-  branch: string
+  /** 留空时按项目配置推导（所选环境 gitBranch → 项目 gitWatch.branches → 本机当前分支） */
+  branch?: string
   commit?: string
   note?: string
   sendMode: 'local' | 'remote'

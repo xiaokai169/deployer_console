@@ -2,6 +2,7 @@ import { statSync } from 'fs'
 import { hostname } from 'os'
 import type {
   AgentsFile,
+  EnvironmentConfig,
   LocalTaskMatch,
   Project,
   PublishQueueSnapshot,
@@ -20,7 +21,7 @@ import type {
 } from '@shared/types'
 import { uid } from '@shared/defaults'
 import { resolveDeployRoot } from '@shared/paths'
-import { probeGitRepo, runGit } from '../utils/git'
+import { probeGitRepo, readLocalGitInfo, runGit } from '../utils/git'
 import { pjoin, shq } from '../utils/shell'
 import { configStore } from './config-store'
 import { resolveOperator } from './operator'
@@ -338,6 +339,33 @@ async function resolveLocalTrackingCommit(
   return sha
 }
 
+function parseBranchNames(raw: string): string[] {
+  return (raw || '')
+    .split(/[,，\s]+/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+}
+
+/**
+ * 按项目配置推导发布分支（不再让用户手选）：
+ * 所选环境的 gitBranch → 项目 gitWatch.branches 第一项 → 本机当前分支。
+ */
+async function resolveTaskBranch(
+  project: Project,
+  environments: EnvironmentConfig[],
+  explicit?: string
+): Promise<string> {
+  const given = (explicit || '').trim()
+  if (given) return given
+  const configured = [
+    ...environments.map((env) => (env.gitBranch || '').trim()),
+    ...parseBranchNames(project.gitWatch?.branches || '')
+  ].filter(Boolean)
+  if (configured.length > 0) return configured[0]
+  const info = await readLocalGitInfo((project.localPath || '').trim())
+  return (info?.branch || '').trim()
+}
+
 function buildTaskTargets(project: Project, environmentIds: string[]): PublishTaskTarget[] {
   return project.environments
     .filter((env) => environmentIds.includes(env.id))
@@ -365,8 +393,10 @@ export async function enqueueTask(
   const environmentIds = Array.from(new Set(payload.environmentIds || [])).filter(Boolean)
   const environments = project.environments.filter((env) => environmentIds.includes(env.id))
   if (environments.length === 0) return { ok: false, message: '请至少选择一个目标环境' }
-  const branch = (payload.branch || '').trim()
-  if (!branch) return { ok: false, message: '请选择要发布的分支' }
+  const branch = await resolveTaskBranch(project, environments, payload.branch)
+  if (!branch) {
+    return { ok: false, message: '无法确定发布分支：请在环境或项目的自动发布分支中配置' }
+  }
   if (payload.sendMode !== 'local' && payload.sendMode !== 'remote') {
     return { ok: false, message: '发送方式无效' }
   }
