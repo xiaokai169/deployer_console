@@ -147,7 +147,7 @@ function runnerText(task: PublishTask): string {
 }
 
 function sendModeText(task: PublishTask): string {
-  return task.sender.sendMode === 'local' ? '本地发送' : '远程发送'
+  return task.sender.sendMode === 'local' ? '本地发送（本地构建）' : '远程发送（远程构建）'
 }
 
 function previewTask(task: PublishTask): void {

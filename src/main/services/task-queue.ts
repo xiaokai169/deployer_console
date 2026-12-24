@@ -107,11 +107,15 @@ export class TaskQueueClient {
   }
 
   get connected(): boolean {
-    return this.ssh !== null
+    return this.ssh !== null && this.ssh.alive
   }
 
   async connect(): Promise<void> {
-    if (this.ssh) return
+    if (this.ssh?.alive) return
+    if (this.ssh) {
+      this.ssh.close()
+      this.ssh = null
+    }
     const ssh = new SshClient(this.connection.server, this.connection.secret, 20000)
     await ssh.connect()
     try {
@@ -410,13 +414,17 @@ export async function enqueueTask(
   const now = new Date().toISOString()
   const projectKey = project.teamKey || slugify(project.name)
   const targets = buildTaskTargets(project, environmentIds)
-  let commit = (payload.commit || '').trim() || undefined
-  if (!commit) {
-    commit = await resolveLocalTrackingCommit(
-      project.localPath.trim(),
-      project.gitWatch?.remote || 'origin',
-      branch
-    )
+  // 远程构建（worktree）需要明确提交；本地构建（领取方本机工作区）不需要固定提交
+  let commit: string | undefined
+  if (payload.sendMode === 'remote') {
+    commit = (payload.commit || '').trim() || undefined
+    if (!commit) {
+      commit = await resolveLocalTrackingCommit(
+        project.localPath.trim(),
+        project.gitWatch?.remote || 'origin',
+        branch
+      )
+    }
   }
   const assignee: PublishTaskAssignee =
     payload.assigneeType === 'specific'
@@ -443,11 +451,6 @@ export async function enqueueTask(
     requestedAt: now,
     updatedAt: now,
     note: (payload.note || '').trim() || undefined
-  }
-
-  if (payload.sendMode === 'local') {
-    await configStore.saveLocalTask(baseTask)
-    return { ok: true, message: '已创建本地发布任务，本机开始执行', task: baseTask }
   }
 
   const client = createQueueClient()

@@ -36,6 +36,11 @@ export class SshClient {
   private ready = false
   private closed = false
 
+  /** 连接是否仍然可用（已连接且未被关闭 / 出错） */
+  get alive(): boolean {
+    return this.ready && !this.closed
+  }
+
   constructor(
     private readonly target: ServerConfig,
     private readonly secret: SshSecret,

@@ -612,7 +612,8 @@ export class DeployEngine {
     if (
       (this.state.trigger === 'auto' || this.state.trigger === 'queue') &&
       commit &&
-      !snapshotId
+      !snapshotId &&
+      !this.gitRef?.dirty
     ) {
       const pending = await this.filterPendingEnvironments(project, environments, commit, signal)
       if (pending.length === 0) {
@@ -914,7 +915,8 @@ export class DeployEngine {
       // 并发兜底：拿到锁后再次确认，避免两台机器同时通过预检后重复部署同一提交
       if (
         (this.state.trigger === 'auto' || this.state.trigger === 'queue') &&
-        this.gitRef?.commit
+        this.gitRef?.commit &&
+        !this.gitRef.dirty
       ) {
         const deployed = await readCurrentDeployed(ssh, target, timeoutMs)
         if (deployed?.commit === this.gitRef.commit) {

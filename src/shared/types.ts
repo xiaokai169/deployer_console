@@ -683,7 +683,11 @@ export interface PublishTaskSender {
   operator: string
   hostname: string
   machineId?: string
-  /** local = 本地发送（本机直接执行）；remote = 远程发送（写入配置服务器清单） */
+  /**
+   * 发送方式（指示领取任务的客户端如何构建发布）：
+   * local = 本地发送（领取方在本机工作区本地构建并发布）；
+   * remote = 远程发送（领取方在独立工作区按远程分支提交远程构建并发布）
+   */
   sendMode: 'local' | 'remote'
 }
 

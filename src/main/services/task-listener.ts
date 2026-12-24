@@ -1,6 +1,7 @@
 import { app, BrowserWindow, Notification } from 'electron'
 import { hostname } from 'os'
 import type {
+  JobStartPayload,
   LocalTaskMatch,
   LogEntry,
   LogLevel,
@@ -59,6 +60,8 @@ export class TaskListener {
   private logSeq = 0
   private lastPollAt?: string
   private lastError?: string
+  private lastLoggedError = ''
+  private lastErrorLogAt = 0
   private skipLogAt = new Map<string, number>()
 
   start(): void {
@@ -121,6 +124,12 @@ export class TaskListener {
     }
   }
 
+  private resetClient(): void {
+    this.client?.close()
+    this.client = null
+    this.clientConfigKey = ''
+  }
+
   private async tick(): Promise<void> {
     const config = configStore.getQueueListener()
     if (!config.enabled) return
@@ -128,20 +137,36 @@ export class TaskListener {
     if (Date.now() < this.nextPollAt) return
     this.polling = true
     try {
-      await this.poll(config)
+      try {
+        await this.poll(config)
+      } catch {
+        // 连接可能已被对端释放（SSH 空闲断开）：重建连接后立即重试一次
+        this.resetClient()
+        await this.poll(config)
+      }
       this.lastError = undefined
+      if (this.lastLoggedError) {
+        this.lastLoggedError = ''
+        this.log('OK', '发布任务拉取已恢复正常')
+      }
     } catch (err) {
       this.lastError = friendlySshError(err)
-      this.log('ERROR', `发布任务拉取失败：${this.lastError}`)
-      // 连接异常：下次轮询重建客户端
-      this.client?.close()
-      this.client = null
-      this.clientConfigKey = ''
+      this.logThrottledError(`发布任务拉取失败：${this.lastError}`)
+      this.resetClient()
     } finally {
       this.polling = false
       const interval = configStore.getQueueListener().intervalSec || 15
       this.nextPollAt = Date.now() + interval * 1000
     }
+  }
+
+  /** 相同错误 5 分钟内只打印一次，避免日志刷屏 */
+  private logThrottledError(message: string): void {
+    const now = Date.now()
+    if (message === this.lastLoggedError && now - this.lastErrorLogAt < 5 * 60 * 1000) return
+    this.lastLoggedError = message
+    this.lastErrorLogAt = now
+    this.log('ERROR', message)
   }
 
   private announce(): void {
@@ -335,85 +360,6 @@ export class TaskListener {
     }
   }
 
-  /** 本地发送：直接在本机执行并记录到本机任务记录 */
-  async runLocalTask(task: PublishTask): Promise<void> {
-    const now = new Date().toISOString()
-    if (this.executing) {
-      await configStore.saveLocalTask({
-        ...task,
-        status: 'failed',
-        finishedAt: now,
-        updatedAt: now,
-        result: { ...(task.result || {}), message: '本机已有发布任务正在执行，请稍后重试' }
-      })
-      this.log('WARN', `[任务 ${task.id.slice(0, 8)}] 本机已有发布任务正在执行，已标记失败`)
-      this.announce()
-      return
-    }
-    const match = await matchLocalTask(task)
-    if (!match.ok) {
-      const reason = match.reason || '本地不满足执行条件'
-      await configStore.saveLocalTask({
-        ...task,
-        status: 'failed',
-        finishedAt: now,
-        updatedAt: now,
-        result: { ...(task.result || {}), message: reason }
-      })
-      this.log('WARN', `[任务 ${task.id.slice(0, 8)}] 本地发布任务失败：${reason}`)
-      this.announce()
-      return
-    }
-    const operator = await this.resolveLocalOperator()
-    const agentId = configStore.getMachineId()
-    const running: PublishTask = {
-      ...task,
-      status: 'running',
-      runner: {
-        agentId,
-        operator,
-        hostname: hostname(),
-        claimedAt: now,
-        lastHeartbeatAt: now
-      },
-      updatedAt: now
-    }
-    await configStore.saveLocalTask(running)
-    this.announce()
-
-    this.executing = true
-    try {
-      await this.executeTask(running, match, {
-        onHeartbeat: async () => {
-          const current = configStore.getLocalTasks().find((item) => item.id === running.id)
-          if (!current || current.status !== 'running') return
-          const heartbeatAt = new Date().toISOString()
-          await configStore.saveLocalTask({
-            ...current,
-            updatedAt: heartbeatAt,
-            runner: current.runner
-              ? { ...current.runner, lastHeartbeatAt: heartbeatAt }
-              : current.runner
-          })
-        },
-        complete: async (update) => {
-          const current =
-            configStore.getLocalTasks().find((item) => item.id === running.id) ?? running
-          await configStore.saveLocalTask({
-            ...current,
-            status: update.status,
-            result: { ...(current.result || {}), ...update.result },
-            finishedAt: update.finishedAt,
-            updatedAt: update.finishedAt
-          })
-        }
-      })
-    } finally {
-      this.executing = false
-      this.announce()
-    }
-  }
-
   private async executeTask(
     task: PublishTask,
     match: LocalTaskMatch,
@@ -441,36 +387,53 @@ export class TaskListener {
       .filter((env) => environmentIds.includes(env.id))
       .map((env) => env.name)
       .join('、')
+    // 发送方式决定领取方的构建方式：本地发送 = 本机工作区构建；远程发送 = 独立工作区远程构建
+    const remoteBuild = task.sender.sendMode !== 'local'
     this.log(
       'OK',
-      `[任务 ${shortId}] 开始执行：${project.name} ${task.branch}${
-        task.commit ? ` @ ${task.commit.slice(0, 8)}` : ''
-      } → ${envNames || '无环境'}`
+      `[任务 ${shortId}] 开始执行（${remoteBuild ? '远程构建' : '本地构建'}）：${project.name} ${
+        task.branch
+      }${remoteBuild && task.commit ? ` @ ${task.commit.slice(0, 8)}` : ''} → ${
+        envNames || '无环境'
+      }`
     )
 
     const heartbeatTimer = setInterval(() => {
       void hooks.onHeartbeat()
     }, HEARTBEAT_MS)
     try {
-      const resolved = await this.resolveCommit(task, project)
-      if (!resolved.ok || !resolved.commit) {
-        const message = resolved.message || '无法解析提交'
-        this.log('ERROR', `[任务 ${shortId}] ${message}`)
-        await hooks.complete({
-          status: 'failed',
-          result: { message },
-          finishedAt: new Date().toISOString()
-        })
-        return
+      let commit: string | undefined
+      if (remoteBuild) {
+        const resolved = await this.resolveCommit(task, project)
+        if (!resolved.ok || !resolved.commit) {
+          const message = resolved.message || '无法解析提交'
+          this.log('ERROR', `[任务 ${shortId}] ${message}`)
+          await hooks.complete({
+            status: 'failed',
+            result: { message },
+            finishedAt: new Date().toISOString()
+          })
+          return
+        }
+        commit = resolved.commit
       }
-      const commit = resolved.commit
-      const completion = await this.startEngineAndWait(project.id, environmentIds, task.branch, commit)
+      const completion = await this.startEngineAndWait(
+        project.id,
+        environmentIds,
+        task.branch,
+        commit,
+        remoteBuild
+      )
       const success = completion.status === 'success'
       const message =
         completion.status === 'canceled' ? `任务已取消：${completion.message}` : completion.message
       await hooks.complete({
         status: success ? 'success' : 'failed',
-        result: { releaseName: completion.releaseName, commit, message },
+        result: {
+          releaseName: completion.releaseName,
+          commit: completion.gitRef?.commit || commit,
+          message
+        },
         finishedAt: new Date().toISOString()
       })
       this.log(success ? 'OK' : 'ERROR', `[任务 ${shortId}] ${success ? '完成' : '失败'}：${message}`)
@@ -529,8 +492,26 @@ export class TaskListener {
     projectId: string,
     environmentIds: string[],
     branch: string,
-    commit: string
+    commit: string | undefined,
+    remoteBuild: boolean
   ): Promise<JobCompletion> {
+    // 远程构建：从指定提交在独立工作区检出构建；本地构建：不传 source，引擎使用本机工作区并自行读取本地 Git 信息
+    const payload: JobStartPayload =
+      remoteBuild && commit
+        ? {
+            kind: 'deploy',
+            projectId,
+            environmentIds,
+            trigger: 'queue',
+            gitRef: { branch, commit },
+            source: { mode: 'worktree', commit, branch }
+          }
+        : {
+            kind: 'deploy',
+            projectId,
+            environmentIds,
+            trigger: 'queue'
+          }
     return new Promise<JobCompletion>((resolve) => {
       let settled = false
       const done = (completion: JobCompletion): void => {
@@ -539,18 +520,7 @@ export class TaskListener {
         resolve(completion)
       }
       void deployEngine
-        .start(
-          {
-            kind: 'deploy',
-            projectId,
-            environmentIds,
-            trigger: 'queue',
-            gitRef: { branch, commit },
-            source: { mode: 'worktree', commit, branch }
-          },
-          null,
-          { onComplete: done }
-        )
+        .start(payload, null, { onComplete: done })
         .then((result) => {
           if (!result.started) {
             done({ status: 'failed', message: result.message || '任务启动失败' })

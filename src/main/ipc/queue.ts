@@ -14,10 +14,6 @@ export function registerQueueIpc(): void {
   })
   ipcMain.handle('queue:enqueue', async (_event, payload: PublishTaskEnqueuePayload) => {
     const result = await enqueueTask(payload)
-    if (result.ok && result.task && result.task.sender.sendMode === 'local') {
-      // 本地发送：本机直接执行，不写服务器任务清单
-      void taskListener.runLocalTask(result.task)
-    }
     taskListener.broadcastChanged()
     return result
   })

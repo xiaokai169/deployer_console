@@ -33,7 +33,7 @@ const onlineAgents = computed(() => {
 const canSubmit = computed(() => {
   if (!project.value) return false
   if (selectedEnvIds.value.length === 0) return false
-  if (sendMode.value === 'remote' && assigneeType.value === 'specific' && !assigneeAgentId.value) {
+  if (assigneeType.value === 'specific' && !assigneeAgentId.value) {
     return false
   }
   return !submitting.value
@@ -84,7 +84,7 @@ async function submit(): Promise<void> {
     setNotice('请至少选择一个目标环境', false)
     return
   }
-  if (sendMode.value === 'remote' && assigneeType.value === 'specific' && !assigneeAgentId.value) {
+  if (assigneeType.value === 'specific' && !assigneeAgentId.value) {
     setNotice('请选择要指定的客户端', false)
     return
   }
@@ -95,11 +95,8 @@ async function submit(): Promise<void> {
       environmentIds: selectedEnvIds.value,
       note: note.value.trim() || undefined,
       sendMode: sendMode.value,
-      assigneeType: sendMode.value === 'remote' ? assigneeType.value : 'public',
-      assigneeAgentId:
-        sendMode.value === 'remote' && assigneeType.value === 'specific'
-          ? assigneeAgentId.value
-          : undefined
+      assigneeType: assigneeType.value,
+      assigneeAgentId: assigneeType.value === 'specific' ? assigneeAgentId.value : undefined
     })
     if (!result.ok) {
       setNotice(result.message, false)
@@ -170,68 +167,66 @@ function agentLabel(agent: { operator: string; hostname: string; agentId: string
 
           <div class="field-row">
             <div class="field">
-              <label>发送方式</label>
+              <label>发送方式（领取任务的客户端如何构建发布）</label>
               <div class="pt-radio-row">
                 <label class="pt-radio" :class="{ on: sendMode === 'remote' }">
                   <input v-model="sendMode" type="radio" value="remote" />
                   <span>
                     <b>远程发送</b>
-                    <em>写入配置服务器任务清单，等待在线客户端领取执行</em>
+                    <em>领取的客户端拉取远程分支提交，在独立工作区远程构建并发布</em>
                   </span>
                 </label>
                 <label class="pt-radio" :class="{ on: sendMode === 'local' }">
                   <input v-model="sendMode" type="radio" value="local" />
                   <span>
                     <b>本地发送</b>
-                    <em>本机直接执行，记录在本机任务列表，不写入服务器清单</em>
+                    <em>领取的客户端用本机工作区（当前代码）本地构建并发布</em>
                   </span>
                 </label>
               </div>
             </div>
           </div>
 
-          <template v-if="sendMode === 'remote'">
-            <div class="field-row">
-              <div class="field">
-                <label>接收范围</label>
-                <div class="pt-radio-row">
-                  <label class="pt-radio" :class="{ on: assigneeType === 'public' }">
-                    <input v-model="assigneeType" type="radio" value="public" />
-                    <span>
-                      <b>公开发</b>
-                      <em>任何开启了任务领取且具备条件的客户端都可领取</em>
-                    </span>
-                  </label>
-                  <label class="pt-radio" :class="{ on: assigneeType === 'specific' }">
-                    <input v-model="assigneeType" type="radio" value="specific" />
-                    <span>
-                      <b>指定客户端</b>
-                      <em>只有选中的已登记客户端可以领取</em>
-                    </span>
-                  </label>
-                </div>
+          <div class="field-row">
+            <div class="field">
+              <label>接收范围</label>
+              <div class="pt-radio-row">
+                <label class="pt-radio" :class="{ on: assigneeType === 'public' }">
+                  <input v-model="assigneeType" type="radio" value="public" />
+                  <span>
+                    <b>公开发</b>
+                    <em>任何开启了任务领取且具备条件的客户端都可领取</em>
+                  </span>
+                </label>
+                <label class="pt-radio" :class="{ on: assigneeType === 'specific' }">
+                  <input v-model="assigneeType" type="radio" value="specific" />
+                  <span>
+                    <b>指定客户端</b>
+                    <em>只有选中的已登记客户端可以领取</em>
+                  </span>
+                </label>
               </div>
             </div>
+          </div>
 
-            <div v-if="assigneeType === 'specific'" class="field-row">
-              <div class="field">
-                <label>指定客户端</label>
-                <select v-model="assigneeAgentId">
-                  <option value="">请选择已登记的客户端</option>
-                  <option v-for="agent in agents" :key="agent.agentId" :value="agent.agentId">
-                    {{ agentLabel(agent) }}{{
-                      onlineAgents.some((item) => item.agentId === agent.agentId)
-                        ? '（在线）'
-                        : '（离线）'
-                    }}
-                  </option>
-                </select>
-                <div v-if="agents.length === 0" class="hint">
-                  服务器上还没有已登记的客户端，请先在其它客户端开启「任务领取」
-                </div>
+          <div v-if="assigneeType === 'specific'" class="field-row">
+            <div class="field">
+              <label>指定客户端</label>
+              <select v-model="assigneeAgentId">
+                <option value="">请选择已登记的客户端</option>
+                <option v-for="agent in agents" :key="agent.agentId" :value="agent.agentId">
+                  {{ agentLabel(agent) }}{{
+                    onlineAgents.some((item) => item.agentId === agent.agentId)
+                      ? '（在线）'
+                      : '（离线）'
+                  }}
+                </option>
+              </select>
+              <div v-if="agents.length === 0" class="hint">
+                服务器上还没有已登记的客户端，请先在其它客户端开启「任务领取」
               </div>
             </div>
-          </template>
+          </div>
 
           <div class="field-row">
             <div class="field">
