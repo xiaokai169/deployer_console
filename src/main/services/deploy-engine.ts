@@ -138,6 +138,8 @@ export class DeployEngine {
   private lastSnapshotId?: string
   /** 本次构建对应的分支 / 提交，用于流水溯源 */
   private gitRef?: GitRefInfo
+  /** 本次任务因目标环境已在该提交上而整体跳过（未实际构建/发布） */
+  private skipped = false
   /** 本地工作区本次任务是否已自增过版本号（多构建分组时只加一次） */
   private versionBumped = false
   /** 全局进度只增不减，避免并发目标互相把进度条拉回去 */
@@ -257,6 +259,7 @@ export class DeployEngine {
     this.controller = new AbortController()
     this.lastPercent = 0
     this.groupProgress = null
+    this.skipped = false
     // 每个目标单独维护进度，界面据此为每个服务器显示各自的进度条
     this.targetStates.clear()
     for (const environment of environments) {
@@ -379,7 +382,8 @@ export class DeployEngine {
           trigger: payload.trigger ?? 'manual',
           gitRef: this.gitRef,
           startedAt,
-          finishedAt: new Date().toISOString()
+          finishedAt: new Date().toISOString(),
+          skipped: status === 'success' && this.skipped
         })
       }
       this.finalizeTargets(status)
@@ -618,6 +622,7 @@ export class DeployEngine {
       const pending = await this.filterPendingEnvironments(project, environments, commit, signal)
       if (pending.length === 0) {
         const short = commit.slice(0, 8)
+        this.skipped = true
         this.log('INFO', `目标服务器均已在该提交上（${short}），跳过本次发布`)
         return `已跳过：${environments.map((env) => env.name).join('、')} 均已在提交 ${short} 上`
       }

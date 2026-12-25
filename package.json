@@ -1,6 +1,6 @@
 {
   "name": "deploye",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "private": true,
   "description": "Deploye - 项目发布控制台",
   "main": "./out/main/index.js",

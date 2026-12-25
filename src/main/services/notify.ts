@@ -20,6 +20,8 @@ export interface JobNotifyPayload {
   gitRef?: GitRefInfo
   startedAt: string
   finishedAt: string
+  /** 整次任务因目标已在该提交上而跳过（未实际构建/发布） */
+  skipped?: boolean
 }
 
 const REQUEST_TIMEOUT_MS = 10_000
@@ -134,13 +136,22 @@ export async function sendDingTalkMessage(
 
 function buildJobMessage(payload: JobNotifyPayload): { title: string; text: string } {
   const kind = jobKindLabel(payload.kind)
-  const statusLabel =
-    payload.status === 'success'
+  const skipped = payload.status === 'success' && payload.skipped === true
+  const statusLabel = skipped
+    ? '⏭️ 已跳过'
+    : payload.status === 'success'
       ? '✅ 成功'
       : payload.status === 'canceled'
         ? '⚠️ 已取消'
         : '❌ 失败'
-  const title = `Deploye ${kind}${payload.status === 'success' ? '成功' : payload.status === 'canceled' ? '已取消' : '失败'}：${payload.projectName}`
+  const statusWord = skipped
+    ? '已跳过'
+    : payload.status === 'success'
+      ? '成功'
+      : payload.status === 'canceled'
+        ? '已取消'
+        : '失败'
+  const title = `Deploye ${kind}${statusWord}：${payload.projectName}`
 
   // 正文带上「Deploye」，兼容机器人安全设置为「自定义关键词」的情况
   const lines: string[] = [`### Deploye ${statusLabel}｜${kind}`, `> 项目：**${payload.projectName}**`]
@@ -160,6 +171,9 @@ function buildJobMessage(payload: JobNotifyPayload): { title: string; text: stri
   lines.push(`> 耗时：${formatDuration(payload.startedAt, payload.finishedAt)}`)
   lines.push(`> 时间：${formatLocalTime(payload.finishedAt)}`)
 
+  if (skipped) {
+    lines.push('> 说明：目标环境已在该提交上，本次未执行构建与发布')
+  }
   const detail = truncate(payload.message)
   if (detail) lines.push('', `**详情**：${detail}`)
 
