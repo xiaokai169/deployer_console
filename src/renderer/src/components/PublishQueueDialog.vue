@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import type { PublishTask, PublishTaskStatus, QueueAgent } from '@shared/types'
 import { useProjectStore } from '../stores/project'
 import { useQueueStore } from '../stores/queue'
@@ -164,6 +164,46 @@ function togglePreview(task: PublishTask): void {
 
 const totalCount = computed(() => queueStore.allTasks.length)
 const mineCount = computed(() => queueStore.myTasks.length)
+
+/** 手动调整任务状态（仅在「全部任务」提供）：目标状态选择与提交中标记 */
+const adjustTarget = reactive<Record<string, PublishTaskStatus | ''>>({})
+const adjustBusyId = ref('')
+
+function adjustOptions(task: PublishTask): PublishTaskStatus[] {
+  return (['published', 'success', 'failed'] as PublishTaskStatus[]).filter(
+    (status) => status !== task.status
+  )
+}
+
+async function applyStatus(task: PublishTask): Promise<void> {
+  const target = adjustTarget[task.id]
+  if (!target) {
+    setNotice('请先在「调整状态」中选择目标状态', false)
+    return
+  }
+  const label = statusLabel(target)
+  const warn =
+    target === 'published'
+      ? '将重置为「发布」重新进入排队，等待执行方领取（若原执行方仍在执行，可能重复执行）。'
+      : `将手动标记为「${label}」，之后的执行结果不再写入。`
+  if (!window.confirm(`确认把任务「${task.projectName} ${task.branch}」调整为「${label}」？\n${warn}`)) {
+    return
+  }
+  adjustBusyId.value = task.id
+  try {
+    const result = await queueStore.updateTaskStatus(task.id, target)
+    if (result.ok) {
+      setNotice(result.message || '任务状态已更新', true)
+      adjustTarget[task.id] = ''
+    } else {
+      setNotice(result.message || '调整任务状态失败', false)
+    }
+  } catch (err) {
+    setNotice(`调整任务状态失败：${err instanceof Error ? err.message : String(err)}`, false)
+  } finally {
+    adjustBusyId.value = ''
+  }
+}
 </script>
 
 <template>
@@ -306,6 +346,11 @@ const mineCount = computed(() => queueStore.myTasks.length)
               </span>
             </div>
 
+            <div v-if="task.manualAdjust" class="pq-manual">
+              手动调整：{{ statusLabel(task.manualAdjust.from) }} → {{ statusLabel(task.status) }}
+              （{{ task.manualAdjust.by }}，{{ formatTime(task.manualAdjust.at) }}）
+            </div>
+
             <div class="pq-task-actions">
               <button class="btn sm" @click="togglePreview(task)">
                 {{
@@ -314,6 +359,22 @@ const mineCount = computed(() => queueStore.myTasks.length)
                     : '本地可执行性'
                 }}
               </button>
+              <template v-if="tab === 'all'">
+                <span class="spacer"></span>
+                <select v-model="adjustTarget[task.id]" class="pq-status-select">
+                  <option value="">调整状态…</option>
+                  <option v-for="option in adjustOptions(task)" :key="option" :value="option">
+                    {{ statusLabel(option) }}
+                  </option>
+                </select>
+                <button
+                  class="btn sm"
+                  :disabled="adjustBusyId === task.id || !adjustTarget[task.id]"
+                  @click="applyStatus(task)"
+                >
+                  {{ adjustBusyId === task.id ? '调整中...' : '应用' }}
+                </button>
+              </template>
             </div>
 
             <div
@@ -340,7 +401,7 @@ const mineCount = computed(() => queueStore.myTasks.length)
 
       <div class="modal-foot">
         <span class="hint">
-          任务状态：发布（待领取）→ 执行中 → 完成 / 失败；失败会记录原因。
+          任务状态：发布（待领取）→ 执行中 → 完成 / 失败；失败会记录原因。「全部任务」可手动调整状态。
         </span>
         <span class="spacer"></span>
         <button class="btn primary" @click="close">关闭</button>
@@ -520,7 +581,21 @@ const mineCount = computed(() => queueStore.myTasks.length)
 .pq-task-actions {
   margin-top: 8px;
   display: flex;
+  align-items: center;
   gap: 6px;
+}
+.pq-status-select {
+  padding: 3px 6px;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+}
+.pq-manual {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-dim);
 }
 .pq-preview {
   margin-top: 6px;

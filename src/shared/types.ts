@@ -715,6 +715,13 @@ export interface PublishTaskResult {
   skipped?: string[]
 }
 
+/** 手动调整任务状态的记录（防止卡死任务无法结束） */
+export interface PublishTaskManualAdjust {
+  by: string
+  at: string
+  from: PublishTaskStatus
+}
+
 export interface PublishTask {
   version: 1
   id: string
@@ -738,6 +745,14 @@ export interface PublishTask {
   runner?: PublishTaskRunner
   finishedAt?: string
   result?: PublishTaskResult
+  /** 最近一次手动调整状态的记录 */
+  manualAdjust?: PublishTaskManualAdjust
+}
+
+/** 手动调整任务状态的结果 */
+export interface PublishTaskStatusUpdateResult {
+  ok: boolean
+  message: string
 }
 
 /** 已开启「任务领取」的客户端登记 */
@@ -847,6 +862,11 @@ export interface DeployeApi {
   enqueuePublishTask(payload: PublishTaskEnqueuePayload): Promise<PublishTaskEnqueueResult>
   /** 计算当前客户端对某条任务的本地可执行性（不落盘） */
   previewTaskLocal(taskId: string): Promise<LocalTaskMatch>
+  /** 手动调整任务状态（发布重新排队 / 完成 / 失败），用于解除卡死任务 */
+  updatePublishTaskStatus(
+    taskId: string,
+    status: PublishTaskStatus
+  ): Promise<PublishTaskStatusUpdateResult>
   onQueueChanged(cb: () => void): number
   pickDirectory(): Promise<string | null>
   pickKeyFile(): Promise<string | null>

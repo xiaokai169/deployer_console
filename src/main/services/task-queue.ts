@@ -12,6 +12,7 @@ import type {
   PublishTaskEnqueueResult,
   PublishTaskRunner,
   PublishTaskStatus,
+  PublishTaskStatusUpdateResult,
   PublishTaskTarget,
   QueueAgent,
   QueueListenerConfig,
@@ -586,6 +587,86 @@ export async function completeTask(
     file.updatedAt = update.finishedAt
     await client.writeTasks(file)
   })
+}
+
+/** 将任务切换到手动调整后的状态，并记录调整人与原状态 */
+function applyManualStatus(
+  task: PublishTask,
+  status: PublishTaskStatus,
+  by: string,
+  at: string
+): void {
+  const from = task.status
+  task.status = status
+  task.updatedAt = at
+  task.manualAdjust = { by, at, from }
+  if (status === 'published') {
+    // 重新排队：清空执行方与完成信息，等待执行方重新领取
+    delete task.runner
+    delete task.finishedAt
+    delete task.result
+  } else {
+    task.finishedAt = at
+  }
+}
+
+/**
+ * 手动调整任务状态，用于解除卡死任务：
+ * - 改为「发布」：重新进入待领取队列；
+ * - 改为「完成」/「失败」：人工终结任务，记录调整人。
+ * 不允许手动改为「执行中」（没有执行方会刷新心跳，只会继续卡住）。
+ */
+export async function updateTaskStatus(
+  taskId: string,
+  status: PublishTaskStatus
+): Promise<PublishTaskStatusUpdateResult> {
+  if (status === 'running') {
+    return { ok: false, message: '不能手动改为「执行中」，请改为 发布 / 完成 / 失败' }
+  }
+  if (status !== 'published' && status !== 'success' && status !== 'failed') {
+    return { ok: false, message: '无效的任务状态' }
+  }
+  let operator = ''
+  try {
+    operator = await resolveOperator({})
+  } catch {
+    operator = ''
+  }
+  const who = `${operator || '未知'} @ ${hostname() || '未知主机'}`
+  const now = new Date().toISOString()
+
+  // 本机任务记录（历史本地发送任务）
+  const localTask = configStore.getLocalTasks().find((item) => item.id === taskId)
+  if (localTask) {
+    if (localTask.status === status) {
+      return { ok: false, message: `任务已是「${publishStatusLabel(status)}」状态` }
+    }
+    applyManualStatus(localTask, status, who, now)
+    await configStore.saveLocalTask(localTask)
+    return { ok: true, message: `任务已手动调整为「${publishStatusLabel(status)}」` }
+  }
+
+  const client = createQueueClient()
+  if (!client) return { ok: false, message: '请先配置团队配置仓库连接' }
+  try {
+    await client.connect()
+    return await client.withLock(async () => {
+      const file = await client.readTasks()
+      const task = file.tasks.find((item) => item.id === taskId)
+      if (!task) return { ok: false, message: '任务不存在或已被清理' }
+      if (task.status === status) {
+        return { ok: false, message: `任务已是「${publishStatusLabel(status)}」状态` }
+      }
+      applyManualStatus(task, status, who, now)
+      file.updatedAt = now
+      await client.writeTasks(file)
+      return { ok: true, message: `任务已手动调整为「${publishStatusLabel(status)}」` }
+    })
+  } catch (err) {
+    return { ok: false, message: friendlySshError(err) }
+  } finally {
+    client.close()
+  }
 }
 
 /** 将执行方失联（超过租约无心跳）的执行中任务标记为失败并记录原因 */

@@ -86,6 +86,8 @@ const api: DeployeApi = {
   saveQueueListener: (config) => ipcRenderer.invoke('queue:saveListener', config),
   enqueuePublishTask: (payload) => ipcRenderer.invoke('queue:enqueue', payload),
   previewTaskLocal: (taskId) => ipcRenderer.invoke('queue:previewLocal', taskId),
+  updatePublishTaskStatus: (taskId, status) =>
+    ipcRenderer.invoke('queue:setStatus', taskId, status),
   onQueueChanged: (cb) => subscribe('queue:changed', cb),
   startJob: (payload) => ipcRenderer.invoke('job:start', payload),
   cancelJob: (projectId) => ipcRenderer.invoke('job:cancel', projectId),

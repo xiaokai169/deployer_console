@@ -35,6 +35,9 @@ export class SshClient {
   private client = new Client()
   private ready = false
   private closed = false
+  /** 复用的 SFTP 通道：同一条 SSH 会话反复打开而不关闭会耗尽服务端 MaxSessions */
+  private sftpChannel: SFTPWrapper | null = null
+  private sftpPending: Promise<SFTPWrapper> | null = null
 
   /** 连接是否仍然可用（已连接且未被关闭 / 出错） */
   get alive(): boolean {
@@ -53,6 +56,7 @@ export class SshClient {
     this.client.on('close', () => {
       this.ready = false
       this.closed = true
+      this.sftpChannel = null
     })
   }
 
@@ -203,12 +207,45 @@ export class SshClient {
   }
 
   async sftp(): Promise<SFTPWrapper> {
-    return new Promise((resolve, reject) => {
-      this.client.sftp((err, sftp) => {
-        if (err) reject(err)
-        else resolve(sftp)
+    if (this.sftpChannel) return this.sftpChannel
+    if (this.sftpPending) return this.sftpPending
+    if (this.closed) throw new Error('SSH 连接已关闭')
+    const pending = new Promise<SFTPWrapper>((resolve, reject) => {
+      queueMicrotask(() => {
+        try {
+          this.client.sftp((err, sftp) => {
+            if (this.sftpPending === pending) this.sftpPending = null
+            if (err) {
+              reject(err)
+              return
+            }
+            if (this.closed) {
+              try {
+                sftp.end()
+              } catch {
+                /* ignore */
+              }
+              reject(new Error('SSH 连接已关闭'))
+              return
+            }
+            this.sftpChannel = sftp
+            // 通道被关闭 / 出错后清空缓存，下次调用重新打开
+            const release = (): void => {
+              if (this.sftpChannel === sftp) this.sftpChannel = null
+            }
+            sftp.once('close', release)
+            sftp.once('end', release)
+            sftp.on('error', release)
+            resolve(sftp)
+          })
+        } catch (err) {
+          if (this.sftpPending === pending) this.sftpPending = null
+          reject(err)
+        }
       })
     })
+    this.sftpPending = pending
+    return pending
   }
 
   async upload(
@@ -379,6 +416,15 @@ export class SshClient {
     if (this.closed) return
     this.closed = true
     this.ready = false
+    const sftp = this.sftpChannel
+    this.sftpChannel = null
+    if (sftp) {
+      try {
+        sftp.end()
+      } catch {
+        /* ignore */
+      }
+    }
     try {
       this.client.end()
     } catch {

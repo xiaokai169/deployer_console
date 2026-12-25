@@ -5,6 +5,8 @@ import type {
   PublishTask,
   PublishTaskEnqueuePayload,
   PublishTaskEnqueueResult,
+  PublishTaskStatus,
+  PublishTaskStatusUpdateResult,
   QueueAgent,
   QueueListenerConfig
 } from '@shared/types'
@@ -123,6 +125,15 @@ export const useQueueStore = defineStore('queue', {
     clearPreview(): void {
       this.previewTaskId = ''
       this.preview = null
+    },
+    /** 手动调整任务状态（发布重新排队 / 完成 / 失败） */
+    async updateTaskStatus(
+      taskId: string,
+      status: PublishTaskStatus
+    ): Promise<PublishTaskStatusUpdateResult> {
+      const result = await window.api.updatePublishTaskStatus(taskId, status)
+      await this.refresh()
+      return result
     }
   }
 })
