@@ -1,7 +1,7 @@
 import { promises as fs } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
-import { app, type WebContents } from 'electron'
+import { app, BrowserWindow, type WebContents } from 'electron'
 import type {
   DiffResult,
   EnvironmentConfig,
@@ -1497,13 +1497,20 @@ export class DeployEngine {
   }
 
   private emit(channel: string, payload: object): void {
+    const message = {
+      ...payload,
+      projectId: this.projectId,
+      jobId: this.jobId
+    }
     if (this.sender && !this.sender.isDestroyed()) {
       // 所有事件都带上来源项目，渲染进程据此把状态与日志分流到对应项目
-      this.sender.send(channel, {
-        ...payload,
-        projectId: this.projectId,
-        jobId: this.jobId
-      })
+      this.sender.send(channel, message)
+      return
+    }
+    // 队列任务 / 自动发布等没有发起窗口的任务：广播到所有窗口，
+    // 界面仍可看到实时日志、进度与目标状态，而不是结束才弹出结果
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send(channel, message)
     }
   }
 }
